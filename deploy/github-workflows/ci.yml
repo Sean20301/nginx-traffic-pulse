@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up Node.js (for Live UI JS syntax check)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Python unit tests & JS syntax validation
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Verify VERSION matches src/__init__.py
+        run: |
+          python - <<'PY'
+          import pathlib, src
+          ver = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
+          assert ver == src.__version__, f"Version mismatch: VERSION={ver!r} vs src.__version__={src.__version__!r}"
+          print(f"[OK] Version synchronized: {ver}")
+          PY

@@ -1,0 +1,39 @@
+[Unit]
+Description=Nginx Traffic Pulse — Real-Time Visitor Monitor & IP Intelligence (Read-Only)
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ntp-analytics
+Group=ntp-analytics
+WorkingDirectory=/opt/nginx-traffic-pulse
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=NTP_CONFIG=/etc/nginx-traffic-pulse/config.json
+ExecStart=/usr/bin/python3 /opt/nginx-traffic-pulse/src/live_monitor.py
+Restart=on-failure
+RestartSec=3
+MemoryMax=256M
+CPUQuota=50%
+# Strict least-privilege systemd sandboxing
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Grants strictly read-only traversal of 0700 www:www Nginx access logs without root
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadOnlyPaths=/var/log/nginx /opt/nginx-traffic-pulse /etc/nginx-traffic-pulse
+ReadWritePaths=/var/lib/nginx-traffic-pulse
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

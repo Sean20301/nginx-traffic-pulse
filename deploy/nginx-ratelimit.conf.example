@@ -1,0 +1,4 @@
+# Place in http {} context (e.g. /etc/nginx/conf.d/00-ntp-ratelimit.conf)
+# Dedicated rate-limiting zones for the private analytics portal
+limit_req_zone $binary_remote_addr zone=ntp_portal:10m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=ntp_ipcheck:5m rate=1r/s;

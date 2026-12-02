@@ -1,0 +1,67 @@
+{
+  "site_name": "Example Corp",
+  "primary_domain": "example.com",
+  "site_hosts": [
+    "example.com",
+    "www.example.com"
+  ],
+  "portal_domain": "analytics.example.com",
+  "portal_title": "多站点中文流量统计与 IP 体检中心",
+  "timezone_offset_hours": 8,
+  "internal_ips": [
+    "127.0.0.1",
+    "::1",
+    "192.0.2.10"
+  ],
+  "paths": {
+    "log_dir": "/var/log/nginx",
+    "primary_log": "/var/log/nginx/example.com.log",
+    "portal_output_dir": "/var/www/analytics.example.com",
+    "report_dir": "/var/log/nginx-traffic-pulse/reports",
+    "geoip_city_db": "/opt/nginx-traffic-pulse/data/dbip-city-lite.mmdb",
+    "geoip_asn_db": "/opt/nginx-traffic-pulse/data/dbip-asn-lite.mmdb",
+    "geoip_fallback_db": "",
+    "cache_db": "/var/lib/nginx-traffic-pulse/ip_intel_cache.db",
+    "sentinel_state_file": "/var/log/nginx-traffic-pulse/sentinel_state.json",
+    "smtp_file": "/etc/nginx-traffic-pulse/smtp.env"
+  },
+  "email": {
+    "recipient": "admin@example.com",
+    "retention_days": 90
+  },
+  "live_monitor": {
+    "host": "127.0.0.1",
+    "port": 18790,
+    "max_tail_mb": 32,
+    "force_check_cooldown_seconds": 60
+  },
+  "sentinel": {
+    "window_minutes": 15,
+    "threshold_5xx": 5,
+    "stale_hours": 6.0,
+    "cooldown_seconds": 7200
+  },
+  "optional_wp": {
+    "enabled": false,
+    "wp_bin": "/usr/local/bin/wp",
+    "wp_path": "",
+    "inquiry_post_type": "inquiry"
+  },
+  "sites": [
+    {
+      "domain": "example.com",
+      "label": "主站官网",
+      "category": "官网"
+    },
+    {
+      "domain": "shop.example.com",
+      "label": "在线商城",
+      "category": "电商"
+    },
+    {
+      "domain": "blog.example.com",
+      "label": "技术博客",
+      "category": "内容"
+    }
+  ]
+}

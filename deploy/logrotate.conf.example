@@ -1,0 +1,33 @@
+# Example logrotate configuration (/etc/logrotate.d/nginx-traffic-pulse)
+# Keeps 40 days of compressed archives (fully supported by traffic_report.py discover_log_files)
+/var/log/nginx/example.com.log
+/var/log/nginx/shop.example.com.log
+/var/log/nginx/blog.example.com.log
+/var/log/nginx/analytics.example.com.log
+{
+    daily
+    rotate 40
+    dateext
+    dateformat -%Y%m%d
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 www-data adm
+    sharedscripts
+    postrotate
+        if [ -s /run/nginx.pid ]; then
+            kill -USR1 "$(cat /run/nginx.pid)" 2>/dev/null || true
+        fi
+    endscript
+}
+
+/var/log/nginx-traffic-pulse/*.log
+{
+    weekly
+    rotate 8
+    compress
+    missingok
+    notifempty
+    copytruncate
+}

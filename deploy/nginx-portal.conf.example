@@ -1,0 +1,100 @@
+# Example Nginx virtual host for private analytics portal (analytics.example.com)
+# Requires deploy/nginx-ratelimit.conf.example in http {} context.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name analytics.example.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/analytics.example.com;
+        allow all;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name analytics.example.com;
+    root /var/www/analytics.example.com;
+    index index.html;
+
+    ssl_certificate     /etc/letsencrypt/live/analytics.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/analytics.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+
+    # Brute-force rate limit & HTTP Basic Auth across the entire portal
+    limit_req_status 429;
+    auth_basic "Nginx Traffic Pulse Portal";
+    auth_basic_user_file /etc/nginx/htpasswd/analytics.example.com.pass;
+
+    add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+    add_header Cache-Control "no-cache, must-revalidate" always;
+
+    location = /live {
+        return 301 /live/;
+    }
+
+    # Stricter rate limit on outbound IP deep-check endpoint
+    location = /live/api/ip-check {
+        limit_req zone=ntp_ipcheck burst=5 nodelay;
+        proxy_pass http://127.0.0.1:18790;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization "";
+        proxy_set_header Accept-Encoding $http_accept_encoding;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_hide_header X-Robots-Tag;
+        proxy_hide_header Cache-Control;
+        proxy_read_timeout 20s;
+        add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+    }
+
+    location ^~ /live/ {
+        limit_req zone=ntp_portal burst=30 nodelay;
+        proxy_pass http://127.0.0.1:18790;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization "";
+        proxy_set_header Accept-Encoding $http_accept_encoding;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_hide_header X-Robots-Tag;
+        proxy_hide_header Cache-Control;
+        proxy_read_timeout 20s;
+        add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+    }
+
+    location / {
+        limit_req zone=ntp_portal burst=30 nodelay;
+        try_files $uri $uri/ =404;
+    }
+
+    access_log /var/log/nginx/analytics.example.com.log;
+    error_log  /var/log/nginx/analytics.example.com.error.log;
+}

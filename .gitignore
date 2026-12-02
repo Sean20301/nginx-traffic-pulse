@@ -1,0 +1,38 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Local private configuration & secrets (NEVER commit!)
+config.json
+config.local.json
+smtp.env
+smtp.local.env
+.env
+.env.*
+!.env.example
+!smtp.example.env
+!config.example.json
+
+# Runtime databases, logs, and offline GeoIP binaries
+*.db
+*.db-wal
+*.db-shm
+*.mmdb
+*.mmdb.gz
+*.log
+*.gz
+/output/
+/reports/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
