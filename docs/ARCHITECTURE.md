@@ -37,3 +37,16 @@
   - L2：WAL 模式 SQLite（`/var/lib/nginx-traffic-pulse/ip_intel_cache.db`），单次 `/api/live` 请求合并全部去重 IP 做单条 `SELECT ... WHERE ip IN (...)` 批量查询，每 6 小时自动清理超 7 天过期行；
   - L3：离线 DB-IP City + ASN MMDB（零网络延迟初判），新真人 IP 异步提交 4 线程后台队列做深度检查。
 - **传输优化**：`/api/live` 内置基于 `(log_size, log_mtime_ns, intel_version)` 的 3 秒微缓存，配合按需 `gzip` 压缩（典型 JSON 体积从 ~300 KB 降至 ~20 KB，缩减 92%–96%）。
+
+## 4. 零 JS 扩展日志解析、访客时区与地域语言交叉核验（v1.1.0+）
+
+1. **向后兼容的扩展日志格式（`deploy/nginx-log-format.conf.example`）**：
+   - 在标准 Nginx `combined` 格式末尾追加 3 个浏览器原生 HTTP 请求头：`"$http_accept_language" "$http_sec_fetch_site" "$http_sec_fetch_mode"`。
+   - 正则 `LOG_LINE_RE` 将末尾 3 个引号组设为可选，严格区分**旧格式未采集（`""`）**与**已开启但客户端未发送（`"-"`）**，并经实测 100% 向后兼容 `goaccess --log-format=COMBINED`。
+2. **IANA 当地时区与多时区旧缓存自动补全**：
+   - 深度体检从 `api.ipquery.io` / `ipwho.is` 提取标准 IANA `timezone`（如 `Asia/Riyadh`、`America/Los_Angeles`）与 UTC 偏移秒数写入 SQLite 缓存；单时区国家由离线映射表即时补全。
+   - 使用 Python 内置 `zoneinfo.ZoneInfo`（支持夏令时，无 `tzdata` 环境自动降级为 UTC 偏移）将访客最近活跃时间换算为当地时间与作息分段（工作时间 / 晚间 / 清晨 / 深夜）。
+   - 对于升级前已缓存的多时区国家旧记录，后台队列自动执行一次 `tz_backfill_tried` 补查，避免重复请求。
+3. **IP 地域 × 浏览器语言 × `Sec-Fetch` 交叉判定（`evaluate_locale_consistency`）**：
+   - 使用 BCP-47 权重解析器（`parse_accept_language`）按 `q` 值提取最高优先级主语言；
+   - 自动豁免全球外贸商务通用英语（`en-*`）与多语种国家，精准标注「地域语言一致」、「跨境语言错配（如非华语区 IP + `zh-CN`）」、「缺语言头·疑似脚本」以及「现代 Chrome/Edge/Firefox 缺失 `Sec-Fetch` 伪装脚本」，并联动高意向买家评分。

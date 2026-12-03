@@ -20,6 +20,8 @@
    - SQLite 查询全部参数化；
    - 所有子进程调用（`goaccess`、可选 `wp` CLI）均采用参数列表，严禁 `shell=True`；
    - `domain` 参数严格校验白名单，`ip` 参数严格校验 `ipaddress.ip_address()`。
+6. **隐私极简与 SEO / GEO 零侵入保障**：
+   - 可选的 `ntp_extended` 扩展格式仅在 Nginx 完成响应后异步将浏览器原生标准头 `Accept-Language`、`Sec-Fetch-Site`、`Sec-Fetch-Mode` 写入本地日志，**不向客户端注入 1 字节 JS，不读取 Cookie/设备指纹，不修改任何 HTTP 响应头、HTML、状态码或缓存策略**，对被监控站点的 SEO、GEO 及 Core Web Vitals 零影响。
 
 ## 2. 凭据管理规范
 

@@ -1140,7 +1140,10 @@ class IpIntelService:
         return out
 
     def schedule_background_check(self, ips: list[str], max_new: int = 8) -> None:
-        """Queue uncached public IPs for non-blocking background deep checks."""
+        """
+        Queue uncached public IPs (plus legacy multi-timezone cache entries missing
+        an IANA timezone once) for non-blocking background deep checks.
+        """
         self.prune_expired(force=False)
         queued = 0
         for ip in ips:
@@ -1148,18 +1151,25 @@ class IpIntelService:
                 break
             if not is_valid_public_ip(ip):
                 continue
-            if self.get_cached(ip) is not None:
-                continue
+            cached = self.get_cached(ip)
+            refresh_tz = False
+            if cached is not None:
+                if cached.get("timezone") or cached.get("tz_backfill_tried"):
+                    continue
+                cc = str(cached.get("country_code") or "").upper().strip()
+                if cc in SINGLE_TZ_BY_COUNTRY:
+                    continue
+                refresh_tz = True
             with self._lock:
                 if ip in self._inflight:
                     continue
                 self._inflight.add(ip)
             queued += 1
-            self._executor.submit(self._run_bg_check, ip)
+            self._executor.submit(self._run_bg_check, ip, refresh_tz)
 
-    def _run_bg_check(self, ip: str) -> None:
+    def _run_bg_check(self, ip: str, refresh_tz: bool = False) -> None:
         try:
-            self.deep_check(ip, force=False)
+            self.deep_check(ip, force=False, refresh_tz=refresh_tz)
         finally:
             with self._lock:
                 self._inflight.discard(ip)
@@ -1202,17 +1212,16 @@ class IpIntelService:
         except Exception:
             return None
 
-    def deep_check(self, ip: str, force: bool = False) -> dict[str, Any]:
+    def deep_check(self, ip: str, force: bool = False, refresh_tz: bool = False) -> dict[str, Any]:
         """Run SSRF-safe HTTPS deep check via ipquery.io + ipwho.is fallback + RDAP, cached 7 days."""
         if force and not self._check_force_rate_limit(ip):
             res = self.get_fast(ip)
             res["cooldown"] = True
             return res
 
-        if not force:
-            cached = self.get_cached(ip)
-            if cached is not None:
-                return self._decorate(cached)
+        prev_cached = self.get_cached(ip)
+        if not force and not refresh_tz and prev_cached is not None:
+            return self._decorate(prev_cached)
 
         data = self.offline.lookup(ip)
         if not is_valid_public_ip(ip):
@@ -1295,9 +1304,16 @@ class IpIntelService:
         data["deep_checked"] = len(sources_used) > 1
         data["source"] = "+".join(sources_used)
         data["checked_at"] = dt.datetime.now(rep.BJT).strftime("%Y-%m-%d %H:%M UTC+8")
+        if refresh_tz or data.get("timezone"):
+            data["tz_backfill_tried"] = True
 
         if data["deep_checked"]:
             self.save_cache(ip, data)
+        elif refresh_tz and prev_cached is not None:
+            merged = dict(prev_cached)
+            merged["tz_backfill_tried"] = True
+            self.save_cache(ip, merged)
+            return self._decorate(merged)
 
         return self._decorate(data)
 
@@ -1760,9 +1776,15 @@ def render_live_ui_html(
   .panel {{ background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }}
   .table-wrap {{ overflow-x:auto; }}
   table {{ width:100%; border-collapse:collapse; font-size:13px; }}
-  th {{ background:#F8FAFC; color:#475569; font-weight:600; text-align:left; padding:10px 12px; border-bottom:1px solid #CBD5E1; white-space:nowrap; }}
-  td {{ padding:10px 12px; border-bottom:1px solid #EEF2F6; vertical-align:top; }}
+  th {{ background:#F8FAFC; color:#475569; font-weight:600; text-align:left; padding:9px 10px; border-bottom:1px solid #CBD5E1; white-space:nowrap; }}
+  td {{ padding:9px 10px; border-bottom:1px solid #EEF2F6; vertical-align:top; }}
   tr:hover td {{ background:#FAFBFD; }}
+  .path-cell {{ max-width:240px; min-width:140px; }}
+  .path-url {{ overflow-wrap:anywhere; word-break:break-word; }}
+  .actions-col {{ position:sticky; right:0; background:var(--card); box-shadow:-6px 0 12px -8px rgba(15,23,42,.18); z-index:2; white-space:nowrap; }}
+  th.actions-col {{ background:#F8FAFC; z-index:3; }}
+  tr:hover td.actions-col {{ background:#FAFBFD; }}
+  .action-btns {{ display:flex; flex-wrap:nowrap; gap:5px; }}
   .mono {{ font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }}
   .tag {{ display:inline-block; font-size:11.5px; font-weight:600; padding:2px 7px; border-radius:999px; margin:0 4px 4px 0; white-space:nowrap; }}
   .t-human {{ background:var(--green-bg); color:var(--green); }}
@@ -1786,12 +1808,58 @@ def render_live_ui_html(
   .trail-tr td {{ background:#FAFBFD; padding-top:4px; padding-bottom:12px; }}
   .trail-row {{ display:flex; gap:12px; align-items:center; padding:4px 0; border-bottom:1px dashed #E2E8F0; }}
   .trail-row:last-child {{ border-bottom:none; }}
+  .trail-path {{ overflow-wrap:anywhere; word-break:break-word; flex:1; }}
   .manual-res {{ background:#FFF; border:1px solid #CBD5E1; border-left:4px solid var(--accent); border-radius:8px; padding:12px 16px; margin-bottom:14px; display:none; }}
   .trunc-warn {{ background:#FFFBEB; border:1px solid #FCD34D; color:#92400E; border-radius:8px; padding:8px 14px; margin-bottom:12px; font-size:12.5px; display:none; }}
-  .cross-tbl {{ width:100%; margin-top:8px; font-size:12px; border:1px solid #E2E8F0; border-radius:6px; overflow:hidden; }}
+  .cross-wrap {{ overflow-x:auto; margin-top:8px; }}
+  .cross-tbl {{ width:100%; font-size:12px; border:1px solid #E2E8F0; border-radius:6px; overflow:hidden; }}
   .cross-tbl th, .cross-tbl td {{ padding:5px 8px; }}
   .live-dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; background:#22C55E; margin-right:6px; }}
-  @media (max-width: 920px) {{ .stats-grid {{ grid-template-columns:repeat(2, minmax(0,1fr)); }} }}
+  .tab-sep {{ width:1px; background:#CBD5E1; margin:0 4px; }}
+  @media (max-width: 960px) {{
+    .stats-grid {{ grid-template-columns:repeat(2, minmax(0,1fr)); }}
+    .path-cell {{ max-width:200px; }}
+  }}
+  @media (max-width: 768px) {{
+    .topbar {{ padding:10px 12px; position:static; }}
+    .topbar-inner {{ gap:8px; }}
+    .brand-row {{ width:100%; gap:6px; }}
+    .brand-row select {{ flex:1 1 100%; width:100%; height:36px; }}
+    .back-btn, .ga-btn {{ font-size:12px; padding:6px 10px; }}
+    .ctrl-row {{ width:100%; gap:6px; }}
+    .pill-btn {{ padding:6px 9px; font-size:12px; min-height:34px; }}
+    #updated-at {{ width:100%; font-size:11.5px; }}
+    .wrap {{ margin:12px auto 28px; padding:0 10px; }}
+    .stats-grid {{ gap:8px; margin-bottom:10px; }}
+    .stat-card {{ padding:10px 12px; }}
+    .stat-lbl .tag {{ display:none; }}
+    .stat-val {{ font-size:17px; }}
+    .stat-sub {{ font-size:11px; }}
+    .toolbar {{ padding:10px; gap:8px; margin-bottom:10px; }}
+    .tabs {{ width:100%; gap:5px; }}
+    .tab-sep {{ display:none; }}
+    .tab {{ padding:6px 9px; font-size:12px; min-height:34px; }}
+    .lookup-box {{ width:100%; }}
+    .lookup-box input {{ flex:1; min-width:0; width:auto; height:36px; }}
+    .lookup-box .btn-sm {{ min-height:36px; padding:6px 12px; }}
+    .panel {{ background:transparent; border:none; overflow:visible; }}
+    .table-wrap {{ overflow:visible; }}
+    table.live-tbl, table.live-tbl tbody, table.live-tbl tr, table.live-tbl td {{ display:block; width:100%; }}
+    table.live-tbl thead {{ display:none; }}
+    table.live-tbl tr.visitor-row {{ background:var(--card); border:1px solid var(--line); border-radius:10px; margin-bottom:10px; padding:10px 12px; box-shadow:0 1px 3px rgba(15,23,42,.04); }}
+    table.live-tbl tr.visitor-row.has-trail {{ border-bottom-left-radius:0; border-bottom-right-radius:0; margin-bottom:0; border-bottom:none; }}
+    table.live-tbl tr.trail-tr {{ background:#F8FAFC; border:1px solid var(--line); border-top:none; border-radius:0 0 10px 10px; margin-bottom:10px; padding:0 10px 10px; }}
+    table.live-tbl tr.trail-tr td {{ padding:0; border:none; background:transparent; }}
+    table.live-tbl tr.visitor-row td {{ padding:5px 0; border-bottom:1px dashed #EEF2F6; max-width:none !important; min-width:0 !important; white-space:normal !important; }}
+    table.live-tbl tr.visitor-row td:last-child {{ border-bottom:none; padding-bottom:0; padding-top:8px; }}
+    table.live-tbl tr.visitor-row td[data-label]::before {{ content:attr(data-label); display:block; font-size:11px; font-weight:600; color:var(--muted); margin-bottom:2px; }}
+    table.live-tbl td.actions-col {{ position:static; box-shadow:none; background:transparent !important; }}
+    table.live-tbl td.actions-col::before {{ display:none !important; }}
+    .action-btns {{ flex-wrap:wrap; gap:6px; }}
+    .action-btns .btn-sm {{ flex:1 1 auto; min-height:36px; text-align:center; }}
+    .trail-row {{ flex-wrap:wrap; gap:6px; align-items:flex-start; }}
+    .trail-path {{ flex:1 1 100%; order:3; font-size:11.5px; }}
+  }}
 </style>
 </head>
 <body>
@@ -1848,7 +1916,7 @@ def render_live_ui_html(
       <button class="tab" data-cat-tab="official_bot">🔵 搜索/AI 爬虫</button>
       <button class="tab" data-cat-tab="other_bot">🟣 普通爬虫</button>
       <button class="tab" data-cat-tab="scanner">🔴 恶意扫描</button>
-      <span style="width:1px;background:#CBD5E1;margin:0 4px;"></span>
+      <span class="tab-sep"></span>
       <button class="tab active" data-view="sessions">按访客 IP 聚合</button>
       <button class="tab" data-view="events">秒级原始流水</button>
     </div>
@@ -1990,7 +2058,7 @@ def render_live_ui_html(
         container.innerHTML = '<div style="padding:36px;text-align:center;color:#64748B;">当前时间窗口与筛选条件下暂无访客记录，可切换时间范围（如「最近 2 小时」或「今日」）。</div>';
         return;
       }}
-      let h = '<table><thead><tr><th>最近活跃</th><th>访客类型</th><th>IP / 归属地 / 当地时间</th><th>IP 体检（干净度 / 机房 / 广播）</th><th>设备 / 浏览器语言</th><th>来源 / 最近访问页</th><th>操作</th></tr></thead><tbody>';
+      let h = '<table class="live-tbl"><thead><tr><th>最近活跃</th><th>访客类型</th><th>IP / 归属地 / 当地时间</th><th>IP 体检（干净度 / 机房 / 广播）</th><th>设备 / 浏览器语言</th><th>来源 / 最近访问页</th><th class="actions-col">操作</th></tr></thead><tbody>';
       for (const s of rows) {{
         const key = s.ip + '|' + s.category;
         const intel = s.intel || {{}};
@@ -2000,30 +2068,30 @@ def render_live_ui_html(
         if (s.lang && s.lang.captured) hdrMeta.push('Accept-Language: ' + (s.lang.raw || '-'));
         if (s.sec_fetch_site || s.sec_fetch_mode) hdrMeta.push('Sec-Fetch: ' + (s.sec_fetch_site || '-') + ' / ' + (s.sec_fetch_mode || '-'));
         if (s.local_time && s.local_time.timezone) hdrMeta.push('时区: ' + s.local_time.timezone + ' (' + s.local_time.utc_offset + ')');
-        const metaLine = hdrMeta.length ? ('<div class="muted" style="margin-top:2px;">' + esc(hdrMeta.join(' · ')) + '</div>') : '';
+        const metaLine = hdrMeta.length ? ('<div class="muted" style="margin-top:2px;overflow-wrap:anywhere;">' + esc(hdrMeta.join(' · ')) + '</div>') : '';
         const trailRowHtml = isOpen ? (
           '<tr class="trail-tr"><td colspan="7"><div class="trail-box">' +
-          '<div><strong>完整访问轨迹（最近 ' + s.trail.length + ' 条）</strong> · <span class="muted">' + esc(s.ua) + '</span></div>' +
+          '<div style="overflow-wrap:anywhere;"><strong>完整访问轨迹（最近 ' + s.trail.length + ' 条）</strong> · <span class="muted">' + esc(s.ua) + '</span></div>' +
           metaLine +
-          s.trail.map(t => '<div class="trail-row"><span class="mono muted" style="white-space:nowrap;">' + esc(t.time) + '</span>' + statusBadge(t.status) + '<span class="mono" style="word-break:break-all;flex:1;">' + esc(t.path) + '</span><span class="muted" style="white-space:nowrap;">' + esc(t.source) + '</span></div>').join('') +
+          s.trail.map(t => '<div class="trail-row"><span class="mono muted" style="white-space:nowrap;">' + esc(t.time) + '</span>' + statusBadge(t.status) + '<span class="mono trail-path">' + esc(t.path) + '</span><span class="muted" style="white-space:nowrap;">' + esc(t.source) + '</span></div>').join('') +
           '</div></td></tr>'
         ) : '';
         const copyBtn = (s.category === 'scanner' || s.disguised_warning || intel.clean_level === 'risk')
-          ? ' <button class="btn-sm" data-copy-block="' + esc(s.ip) + '" title="复制只读封禁规则（CF表达式与Nginx deny）">复制封禁</button>'
+          ? '<button class="btn-sm" data-copy-block="' + esc(s.ip) + '" title="复制只读封禁规则（CF表达式与Nginx deny）">复制封禁</button>'
           : '';
 
-        h += '<tr>' +
-          '<td class="mono" style="white-space:nowrap;"><strong>' + esc(s.last_time) + '</strong><div class="muted">' + s.hits + ' 次 · ' + statusBadge(s.latest_status || 200) + '</div></td>' +
-          '<td>' + catBadge(s.category, s.category_detail, s.disguised_warning, s.high_intent, s.intent_reasons, s.disguised_reasons) + '</td>' +
-          '<td><div class="mono"><strong>' + esc(s.ip) + '</strong></div><div class="muted">' + esc(loc) + '</div>' + localTimeHtml(s.local_time) + '</td>' +
-          '<td>' + intelBadges(intel) + '</td>' +
-          '<td>' + deviceText(s.device, s.os, s.browser) + localeHtml(s.lang, s.locale_check, s.sec_fetch_mode) + '</td>' +
-          '<td style="max-width:340px;"><div class="muted">' + esc(s.source) + '</div><div class="mono" style="word-break:break-all;">' + esc(s.latest_path) + '</div></td>' +
-          '<td style="white-space:nowrap;">' +
-            '<button class="btn-sm" data-trail-key="' + esc(key) + '">' + (isOpen ? '收起' : '轨迹') + '</button> ' +
+        h += '<tr class="visitor-row' + (isOpen ? ' has-trail' : '') + '">' +
+          '<td class="mono" data-label="最近活跃" style="white-space:nowrap;"><strong>' + esc(s.last_time) + '</strong><div class="muted">' + s.hits + ' 次 · ' + statusBadge(s.latest_status || 200) + '</div></td>' +
+          '<td data-label="访客类型">' + catBadge(s.category, s.category_detail, s.disguised_warning, s.high_intent, s.intent_reasons, s.disguised_reasons) + '</td>' +
+          '<td data-label="IP / 归属地 / 当地时间"><div class="mono"><strong>' + esc(s.ip) + '</strong></div><div class="muted">' + esc(loc) + '</div>' + localTimeHtml(s.local_time) + '</td>' +
+          '<td data-label="IP 体检">' + intelBadges(intel) + '</td>' +
+          '<td data-label="设备 / 浏览器语言">' + deviceText(s.device, s.os, s.browser) + localeHtml(s.lang, s.locale_check, s.sec_fetch_mode) + '</td>' +
+          '<td class="path-cell" data-label="来源 / 最近访问页"><div class="muted">' + esc(s.source) + '</div><div class="mono path-url">' + esc(s.latest_path) + '</div></td>' +
+          '<td class="actions-col"><div class="action-btns">' +
+            '<button class="btn-sm" data-trail-key="' + esc(key) + '">' + (isOpen ? '收起' : '轨迹') + '</button>' +
             '<button class="btn-sm' + (intel.deep_checked ? '' : ' red') + '" data-inspect-ip="' + esc(s.ip) + '">' + (intel.deep_checked ? '体检' : '深度体检') + '</button>' +
             copyBtn +
-          '</td>' +
+          '</div></td>' +
           '</tr>' + trailRowHtml;
       }}
       h += '</tbody></table>';
@@ -2034,18 +2102,18 @@ def render_live_ui_html(
         container.innerHTML = '<div style="padding:36px;text-align:center;color:#64748B;">当前条件下暂无请求流水。</div>';
         return;
       }}
-      let h = '<table><thead><tr><th>时间</th><th>分类</th><th>IP / 国家 / 当地</th><th>IP 属性</th><th>设备与语言</th><th>状态</th><th>访问路径</th></tr></thead><tbody>';
+      let h = '<table class="live-tbl"><thead><tr><th>时间</th><th>分类</th><th>IP / 国家 / 当地</th><th>IP 属性</th><th>设备与语言</th><th>状态</th><th>访问路径</th></tr></thead><tbody>';
       for (const e of rows) {{
         const intel = e.intel || {{}};
         const langChip = e.lang_primary ? ('<div class="muted">🌐 ' + esc(e.lang_label || e.lang_primary) + '</div>') : '';
-        h += '<tr>' +
-          '<td class="mono" style="white-space:nowrap;">' + esc(e.time) + '</td>' +
-          '<td>' + catBadge(e.category, e.category_detail, false, false, null, null) + '</td>' +
-          '<td><span class="mono">' + esc(e.ip) + '</span><div class="muted">' + esc(intel.country || '') + '</div>' + localTimeHtml(e.local_time) + '</td>' +
-          '<td>' + intelBadges(intel) + '</td>' +
-          '<td>' + deviceText(e.device, e.os, e.browser) + langChip + '</td>' +
-          '<td>' + statusBadge(e.status) + '</td>' +
-          '<td class="mono" style="word-break:break-all;max-width:360px;">' + esc(e.path) + '<div class="muted">' + esc(e.source) + '</div></td>' +
+        h += '<tr class="visitor-row">' +
+          '<td class="mono" data-label="时间" style="white-space:nowrap;">' + esc(e.time) + '</td>' +
+          '<td data-label="分类">' + catBadge(e.category, e.category_detail, false, false, null, null) + '</td>' +
+          '<td data-label="IP / 归属地"><span class="mono">' + esc(e.ip) + '</span><div class="muted">' + esc(intel.country || '') + '</div>' + localTimeHtml(e.local_time) + '</td>' +
+          '<td data-label="IP 属性">' + intelBadges(intel) + '</td>' +
+          '<td data-label="设备与语言">' + deviceText(e.device, e.os, e.browser) + langChip + '</td>' +
+          '<td data-label="状态">' + statusBadge(e.status) + '</td>' +
+          '<td class="mono path-cell path-url" data-label="访问路径">' + esc(e.path) + '<div class="muted">' + esc(e.source) + '</div></td>' +
           '</tr>';
       }}
       h += '</tbody></table>';
@@ -2112,7 +2180,7 @@ def render_live_ui_html(
       if (cross.matches.length) {{
         crossHtml =
           '<div style="margin-top:10px;"><strong>今日跨站关联命中（' + cross.sites_hit + ' 站 / 共 ' + cross.total_hits + ' 次）：</strong>' +
-          '<table class="cross-tbl"><thead><tr><th>站点</th><th>今日命中</th><th>主要类型</th><th>状态码</th><th>最近路径</th></tr></thead><tbody>' +
+          '<div class="cross-wrap"><table class="cross-tbl"><thead><tr><th>站点</th><th>今日命中</th><th>主要类型</th><th>状态码</th><th>最近路径</th></tr></thead><tbody>' +
           cross.matches.map(m =>
             '<tr><td><strong>' + esc(m.domain) + '</strong> <span class="muted">(' + esc(m.label) + ')</span></td>' +
             '<td class="mono">' + m.hits + '</td>' +
@@ -2120,7 +2188,7 @@ def render_live_ui_html(
             '<td class="mono">' + esc(Object.entries(m.statuses || {{}}).map(([k,v]) => k + ':' + v).join(' ')) + '</td>' +
             '<td class="mono" style="word-break:break-all;">' + esc(m.latest_path) + ' <span class="muted">(' + esc(m.latest_time) + ')</span></td></tr>'
           ).join('') +
-          '</tbody></table></div>';
+          '</tbody></table></div></div>';
       }} else {{
         crossHtml = '<div class="muted" style="margin-top:8px;">今日在全部监控站点中暂无该 IP 记录。</div>';
       }}

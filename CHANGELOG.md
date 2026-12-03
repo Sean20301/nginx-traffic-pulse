@@ -5,6 +5,17 @@ All notable changes to **Nginx Traffic Pulse** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-03
+
+### Fixed & Improved
+- **Responsive Mobile Card Layout & Sticky Actions Column (`src/live_monitor.py`)**:
+  - Added sticky right-aligned actions column (`.actions-col`) and tightened URL wrapping (`.path-cell` / `overflow-wrap: anywhere`) so laptop viewports (`1280px–1366px`) never clip action buttons behind long product URLs.
+  - Added full mobile responsive layout (`@media (max-width: 768px)`): transforms session and raw-event tables into touch-friendly vertical visitor cards (`data-label`) with zero horizontal scrolling, static compact topbar, full-width touch buttons (`min-height: 36px`), and seamlessly attached expandable trail cards.
+- **Automatic Multi-Timezone Legacy Cache Backfill (`src/live_monitor.py`)**:
+  - `IpIntelService.schedule_background_check()` now queues legacy v1.0 cached IPs belonging to multi-timezone countries (e.g. US, BR, RU, CA, AU) that lack an IANA `timezone` field for a single background refresh (`tz_backfill_tried` prevents repeat queries), while continuing to skip single-timezone countries already covered offline.
+- **Documentation Sync**:
+  - Updated `README.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, and `scripts/install.sh` with `deploy/nginx-log-format.conf.example` (`ntp_extended`) architecture, privacy/SEO-neutrality notes, and responsive UI coverage.
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

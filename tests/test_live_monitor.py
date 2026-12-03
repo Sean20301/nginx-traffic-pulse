@@ -527,6 +527,49 @@ class TestLiveMonitor(unittest.TestCase):
             self.assertTrue(by_ip["203.0.113.4"]["disguised_warning"])
             self.assertFalse(by_ip["203.0.113.4"]["high_intent"])
 
+    def test_legacy_multi_tz_cache_backfill_runs_once_and_skips_single_tz(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir, "c.db"))
+            svc.save_cache(
+                "203.0.113.60",
+                {"ip": "203.0.113.60", "country": "沙特阿拉伯", "country_code": "SA", "deep_checked": True},
+            )
+            svc.save_cache(
+                "203.0.113.61",
+                {"ip": "203.0.113.61", "country": "美国", "country_code": "US", "deep_checked": True},
+            )
+
+            submitted: list[tuple[str, bool]] = []
+
+            def fake_submit(fn, ip, refresh_tz=False):
+                submitted.append((ip, refresh_tz))
+                fn(ip, refresh_tz)
+
+            fake_ipq = {
+                "ip": "203.0.113.61",
+                "isp": {"asn": "AS64512", "org": "Example ISP", "isp": "Example ISP"},
+                "location": {"country": "United States", "country_code": "US", "city": "Phoenix", "timezone": "America/Phoenix"},
+                "risk": {"is_datacenter": False, "is_vpn": False, "is_proxy": False, "is_tor": False, "is_mobile": False, "risk_score": 0},
+            }
+            with mock.patch.object(lm, "is_valid_public_ip", return_value=True), mock.patch.object(
+                svc._executor, "submit", side_effect=fake_submit
+            ), mock.patch.object(svc, "_http_get_json", side_effect=[fake_ipq, {"country": "US", "name": "EXAMPLE-US"}]):
+                svc.schedule_background_check(["203.0.113.60", "203.0.113.61"], max_new=6)
+                self.assertEqual(submitted, [("203.0.113.61", True)])
+                svc.schedule_background_check(["203.0.113.60", "203.0.113.61"], max_new=6)
+                self.assertEqual(len(submitted), 1)
+
+            refreshed = svc.get_fast("203.0.113.61")
+            self.assertEqual(refreshed["timezone"], "America/Phoenix")
+            self.assertTrue(refreshed.get("tz_backfill_tried"))
+
+    def test_responsive_sticky_actions_and_mobile_card_styles_present(self) -> None:
+        html_doc = lm.render_live_ui_html(msd.DEFAULT_SITES)
+        self.assertIn(".actions-col", html_doc)
+        self.assertIn("position:sticky; right:0;", html_doc)
+        self.assertIn("@media (max-width: 768px)", html_doc)
+        self.assertIn('data-label="IP / 归属地 / 当地时间"', html_doc)
+
 
 if __name__ == "__main__":
     unittest.main()
