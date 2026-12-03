@@ -45,6 +45,7 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     import maxminddb  # type: ignore
@@ -150,6 +151,456 @@ EU_MEMBER_CODES = {
     "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
     "SI", "ES", "SE",
 }
+
+# Single-primary-timezone countries for instant offline timezone resolution before deep check.
+# Multi-timezone countries (US, CA, RU, AU, BR, MX, ID, KZ) are resolved to their exact city
+# IANA timezone by deep_check (ipquery.io / ipwho.is).
+SINGLE_TZ_BY_COUNTRY: dict[str, str] = {
+    "CN": "Asia/Shanghai",
+    "HK": "Asia/Hong_Kong",
+    "TW": "Asia/Taipei",
+    "MO": "Asia/Macau",
+    "SG": "Asia/Singapore",
+    "MY": "Asia/Kuala_Lumpur",
+    "JP": "Asia/Tokyo",
+    "KR": "Asia/Seoul",
+    "SA": "Asia/Riyadh",
+    "AE": "Asia/Dubai",
+    "QA": "Asia/Qatar",
+    "KW": "Asia/Kuwait",
+    "OM": "Asia/Muscat",
+    "BH": "Asia/Bahrain",
+    "IQ": "Asia/Baghdad",
+    "JO": "Asia/Amman",
+    "LB": "Asia/Beirut",
+    "EG": "Africa/Cairo",
+    "TR": "Europe/Istanbul",
+    "IL": "Asia/Jerusalem",
+    "IR": "Asia/Tehran",
+    "PK": "Asia/Karachi",
+    "IN": "Asia/Kolkata",
+    "BD": "Asia/Dhaka",
+    "TH": "Asia/Bangkok",
+    "VN": "Asia/Ho_Chi_Minh",
+    "PH": "Asia/Manila",
+    "NG": "Africa/Lagos",
+    "GH": "Africa/Accra",
+    "KE": "Africa/Nairobi",
+    "ET": "Africa/Addis_Ababa",
+    "TZ": "Africa/Dar_es_Salaam",
+    "ZA": "Africa/Johannesburg",
+    "MA": "Africa/Casablanca",
+    "DZ": "Africa/Algiers",
+    "TN": "Africa/Tunis",
+    "UZ": "Asia/Tashkent",
+    "KG": "Asia/Bishkek",
+    "AZ": "Asia/Baku",
+    "GE": "Asia/Tbilisi",
+    "AM": "Asia/Yerevan",
+    "GB": "Europe/London",
+    "IE": "Europe/Dublin",
+    "DE": "Europe/Berlin",
+    "FR": "Europe/Paris",
+    "IT": "Europe/Rome",
+    "ES": "Europe/Madrid",
+    "NL": "Europe/Amsterdam",
+    "BE": "Europe/Brussels",
+    "PL": "Europe/Warsaw",
+    "SE": "Europe/Stockholm",
+    "NO": "Europe/Oslo",
+    "CH": "Europe/Zurich",
+    "AT": "Europe/Vienna",
+    "CZ": "Europe/Prague",
+    "RO": "Europe/Bucharest",
+    "GR": "Europe/Athens",
+    "UA": "Europe/Kyiv",
+    "BY": "Europe/Minsk",
+    "CO": "America/Bogota",
+    "PE": "America/Lima",
+    "AR": "America/Argentina/Buenos_Aires",
+    "NZ": "Pacific/Auckland",
+}
+
+# Standard UTC offsets (seconds) used ONLY as fallback when ZoneInfo lacks local tzdata (e.g. Windows).
+FALLBACK_TZ_OFFSETS_SEC: dict[str, int] = {
+    "UTC": 0,
+    "Etc/UTC": 0,
+    "Europe/London": 0,
+    "Europe/Dublin": 0,
+    "Africa/Accra": 0,
+    "Europe/Berlin": 3600,
+    "Europe/Paris": 3600,
+    "Europe/Rome": 3600,
+    "Europe/Madrid": 3600,
+    "Europe/Amsterdam": 3600,
+    "Europe/Brussels": 3600,
+    "Europe/Warsaw": 3600,
+    "Europe/Stockholm": 3600,
+    "Europe/Oslo": 3600,
+    "Europe/Zurich": 3600,
+    "Europe/Vienna": 3600,
+    "Europe/Prague": 3600,
+    "Africa/Lagos": 3600,
+    "Africa/Algiers": 3600,
+    "Africa/Tunis": 3600,
+    "Africa/Casablanca": 3600,
+    "Africa/Cairo": 7200,
+    "Africa/Johannesburg": 7200,
+    "Europe/Bucharest": 7200,
+    "Europe/Athens": 7200,
+    "Europe/Kyiv": 7200,
+    "Asia/Jerusalem": 7200,
+    "Asia/Beirut": 7200,
+    "Asia/Riyadh": 10800,
+    "Asia/Qatar": 10800,
+    "Asia/Kuwait": 10800,
+    "Asia/Bahrain": 10800,
+    "Asia/Baghdad": 10800,
+    "Asia/Amman": 10800,
+    "Europe/Istanbul": 10800,
+    "Europe/Moscow": 10800,
+    "Europe/Minsk": 10800,
+    "Africa/Nairobi": 10800,
+    "Africa/Addis_Ababa": 10800,
+    "Africa/Dar_es_Salaam": 10800,
+    "Asia/Tehran": 12600,
+    "Asia/Dubai": 14400,
+    "Asia/Muscat": 14400,
+    "Asia/Baku": 14400,
+    "Asia/Tbilisi": 14400,
+    "Asia/Yerevan": 14400,
+    "Asia/Karachi": 18000,
+    "Asia/Tashkent": 18000,
+    "Asia/Kolkata": 19800,
+    "Asia/Dhaka": 21600,
+    "Asia/Bishkek": 21600,
+    "Asia/Bangkok": 25200,
+    "Asia/Ho_Chi_Minh": 25200,
+    "Asia/Jakarta": 25200,
+    "Asia/Shanghai": 28800,
+    "Asia/Hong_Kong": 28800,
+    "Asia/Taipei": 28800,
+    "Asia/Macau": 28800,
+    "Asia/Singapore": 28800,
+    "Asia/Kuala_Lumpur": 28800,
+    "Asia/Manila": 28800,
+    "Asia/Tokyo": 32400,
+    "Asia/Seoul": 32400,
+    "Australia/Sydney": 36000,
+    "Pacific/Auckland": 43200,
+    "America/Los_Angeles": -28800,
+    "America/Denver": -25200,
+    "America/Chicago": -21600,
+    "America/Mexico_City": -21600,
+    "America/New_York": -18000,
+    "America/Toronto": -18000,
+    "America/Bogota": -18000,
+    "America/Lima": -18000,
+    "America/Sao_Paulo": -10800,
+    "America/Argentina/Buenos_Aires": -10800,
+}
+
+CHINESE_SPEAKING_COUNTRIES = {"CN", "HK", "TW", "MO", "SG", "MY"}
+
+EXPECTED_LANGS_BY_COUNTRY: dict[str, set[str]] = {
+    "SA": {"ar", "en"},
+    "AE": {"ar", "en", "hi", "ur"},
+    "QA": {"ar", "en"},
+    "KW": {"ar", "en"},
+    "OM": {"ar", "en"},
+    "BH": {"ar", "en"},
+    "IQ": {"ar", "en", "ku"},
+    "JO": {"ar", "en"},
+    "LB": {"ar", "fr", "en"},
+    "EG": {"ar", "en"},
+    "MA": {"ar", "fr", "en"},
+    "DZ": {"ar", "fr", "en"},
+    "TN": {"ar", "fr", "en"},
+    "LY": {"ar", "en"},
+    "SD": {"ar", "en"},
+    "YE": {"ar", "en"},
+    "US": {"en", "es"},
+    "GB": {"en"},
+    "IE": {"en"},
+    "CA": {"en", "fr"},
+    "AU": {"en"},
+    "NZ": {"en"},
+    "RU": {"ru", "en"},
+    "BY": {"ru", "be", "en"},
+    "KZ": {"ru", "kk", "en"},
+    "KG": {"ru", "ky", "en"},
+    "UZ": {"uz", "ru", "en"},
+    "UA": {"uk", "ru", "en"},
+    "AZ": {"az", "ru", "tr", "en"},
+    "GE": {"ka", "ru", "en"},
+    "AM": {"hy", "ru", "en"},
+    "CN": {"zh", "en"},
+    "HK": {"zh", "en"},
+    "TW": {"zh", "en"},
+    "MO": {"zh", "pt", "en"},
+    "SG": {"en", "zh", "ms", "ta"},
+    "MY": {"ms", "en", "zh", "ta"},
+    "NG": {"en", "fr"},
+    "GH": {"en"},
+    "KE": {"en", "sw"},
+    "TZ": {"sw", "en"},
+    "UG": {"en", "sw"},
+    "ET": {"am", "en"},
+    "ZA": {"en", "af"},
+    "SN": {"fr", "en"},
+    "CI": {"fr", "en"},
+    "CM": {"fr", "en"},
+    "BR": {"pt", "en"},
+    "PT": {"pt", "en"},
+    "AO": {"pt", "en"},
+    "MZ": {"pt", "en"},
+    "ES": {"es", "ca", "en"},
+    "MX": {"es", "en"},
+    "CO": {"es", "en"},
+    "PE": {"es", "en"},
+    "CL": {"es", "en"},
+    "AR": {"es", "en"},
+    "EC": {"es", "en"},
+    "VE": {"es", "en"},
+    "DO": {"es", "en"},
+    "PA": {"es", "en"},
+    "CR": {"es", "en"},
+    "UY": {"es", "en"},
+    "DE": {"de", "en"},
+    "AT": {"de", "en"},
+    "CH": {"de", "fr", "it", "en"},
+    "FR": {"fr", "en"},
+    "BE": {"fr", "nl", "en"},
+    "NL": {"nl", "en"},
+    "IT": {"it", "en"},
+    "PL": {"pl", "en"},
+    "RO": {"ro", "en"},
+    "GR": {"el", "en"},
+    "SE": {"sv", "en"},
+    "NO": {"nb", "no", "nn", "en"},
+    "DK": {"da", "en"},
+    "FI": {"fi", "sv", "en"},
+    "CZ": {"cs", "en"},
+    "HU": {"hu", "en"},
+    "TR": {"tr", "en"},
+    "IR": {"fa", "en"},
+    "IL": {"he", "iw", "ar", "ru", "en"},
+    "PK": {"ur", "en"},
+    "IN": {"en", "hi", "ta", "te", "bn", "mr", "gu", "kn", "ml"},
+    "BD": {"bn", "en"},
+    "JP": {"ja", "en"},
+    "KR": {"ko", "en"},
+    "VN": {"vi", "en"},
+    "TH": {"th", "en"},
+    "ID": {"id", "ms", "en"},
+    "PH": {"en", "tl", "fil"},
+}
+
+MODERN_FETCH_BROWSERS = {"Chrome", "Edge", "Firefox"}
+
+
+def parse_localtime_offset_seconds(localtime_str: str, ref_utc: dt.datetime | None = None) -> int | None:
+    """Derive UTC offset in seconds from an API naive localtime ISO string (rounded to 15 min)."""
+    if not localtime_str:
+        return None
+    cleaned = localtime_str.strip().replace(" ", "T")
+    if cleaned.endswith("Z"):
+        return 0
+    try:
+        parsed = dt.datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        off = parsed.utcoffset()
+        return int(off.total_seconds()) if off is not None else None
+    now_utc = (ref_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc).replace(tzinfo=None)
+    delta_sec = (parsed - now_utc).total_seconds()
+    rounded = int(round(delta_sec / 900.0) * 900)
+    if -43200 <= rounded <= 50400:
+        return rounded
+    return None
+
+
+def _format_utc_offset(offset_td: dt.timedelta | None) -> str:
+    if offset_td is None:
+        return ""
+    total_min = int(round(offset_td.total_seconds() / 60))
+    sign = "+" if total_min >= 0 else "-"
+    abs_min = abs(total_min)
+    hrs, mins = divmod(abs_min, 60)
+    if mins:
+        return f"UTC{sign}{hrs}:{mins:02d}"
+    return f"UTC{sign}{hrs}"
+
+
+def format_visitor_local_time(
+    ts_epoch: float,
+    tz_name: str,
+    tz_offset_sec: int | None = None,
+) -> dict[str, Any]:
+    """
+    Convert a Unix timestamp into the visitor's local time using IANA ZoneInfo
+    (DST-aware on Linux/macOS) with clean UTC-offset fallback on tzdata-less hosts.
+    """
+    tz_clean = (tz_name or "").strip()
+    tzinfo: dt.tzinfo | None = None
+    if tz_clean:
+        try:
+            tzinfo = ZoneInfo(tz_clean)
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            tzinfo = None
+
+    if tzinfo is None and isinstance(tz_offset_sec, int) and -43200 <= tz_offset_sec <= 50400:
+        tzinfo = dt.timezone(dt.timedelta(seconds=tz_offset_sec))
+
+    if tzinfo is None and tz_clean in FALLBACK_TZ_OFFSETS_SEC:
+        tzinfo = dt.timezone(dt.timedelta(seconds=FALLBACK_TZ_OFFSETS_SEC[tz_clean]))
+
+    if tzinfo is None:
+        return {
+            "timezone": tz_clean,
+            "local_time": "",
+            "local_datetime": "",
+            "utc_offset": "",
+            "period_code": "",
+            "period_label": "",
+        }
+
+    local_dt = dt.datetime.fromtimestamp(ts_epoch, tz=dt.timezone.utc).astimezone(tzinfo)
+    hour = local_dt.hour
+    if 8 <= hour <= 18:
+        period_code, period_label = "work", "☀️ 工作时间"
+    elif 19 <= hour <= 22:
+        period_code, period_label = "evening", "🌆 晚间"
+    elif 6 <= hour <= 7:
+        period_code, period_label = "morning", "🌅 清晨"
+    else:
+        period_code, period_label = "night", "🌙 深夜/凌晨"
+
+    return {
+        "timezone": tz_clean,
+        "local_time": local_dt.strftime("%H:%M"),
+        "local_datetime": local_dt.strftime("%m-%d %H:%M"),
+        "utc_offset": _format_utc_offset(local_dt.utcoffset()),
+        "period_code": period_code,
+        "period_label": period_label,
+    }
+
+
+def evaluate_locale_consistency(
+    country_code: str,
+    lang_info: dict[str, Any],
+    sec_fetch_mode: str,
+    sec_fetch_site: str,
+    browser: str,
+    category: str,
+) -> dict[str, Any]:
+    """
+    Cross-check visitor IP country against browser Accept-Language & Sec-Fetch headers.
+    Strictly distinguishes legacy logs where headers were not logged (captured=False)
+    from extended logs where the client genuinely omitted browser headers ('-').
+    """
+    if category != "human":
+        return {"status": "na", "label": "", "suspicious": False, "mismatch": False, "detail": ""}
+
+    if not lang_info.get("captured"):
+        return {
+            "status": "uncollected",
+            "label": "",
+            "suspicious": False,
+            "mismatch": False,
+            "detail": "日志未开启扩展语言头字段",
+        }
+
+    if not lang_info.get("present"):
+        return {
+            "status": "missing_lang",
+            "label": "缺语言头·疑似脚本",
+            "suspicious": True,
+            "mismatch": False,
+            "detail": "扩展日志已开启，但客户端访问页面未发送 Accept-Language 请求头",
+        }
+
+    fetch_captured = bool(sec_fetch_mode or sec_fetch_site)
+    if (
+        fetch_captured
+        and browser in MODERN_FETCH_BROWSERS
+        and sec_fetch_mode == "-"
+        and sec_fetch_site == "-"
+    ):
+        return {
+            "status": "missing_fetch",
+            "label": "缺 Fetch 头·疑似伪装",
+            "suspicious": True,
+            "mismatch": False,
+            "detail": f"UA 宣称 {browser}，但缺失现代浏览器必备的 Sec-Fetch 请求头",
+        }
+
+    cc = (country_code or "").upper().strip()
+    primary = str(lang_info.get("primary") or "")
+    base = str(lang_info.get("base") or "").lower()
+    region = str(lang_info.get("region") or "").upper()
+
+    if not cc:
+        return {
+            "status": "collected",
+            "label": "已采集语言",
+            "suspicious": False,
+            "mismatch": False,
+            "detail": f"浏览器主语言 {primary}（IP 国家待解析）",
+        }
+
+    if base == "zh" and cc not in CHINESE_SPEAKING_COUNTRIES:
+        return {
+            "status": "mismatch",
+            "label": f"跨境中文 ({cc} IP·{primary})",
+            "suspicious": False,
+            "mismatch": True,
+            "detail": f"IP 归属 {cc}（非华语区），但浏览器主语言为 {primary}（可能为海外代理或海外华人）",
+        }
+
+    expected = EXPECTED_LANGS_BY_COUNTRY.get(cc)
+    if expected is not None:
+        if base in expected or (region and region == cc):
+            return {
+                "status": "match",
+                "label": "地域语言一致",
+                "suspicious": False,
+                "mismatch": False,
+                "detail": f"IP 归属 {cc} 与浏览器语言 {primary} 一致",
+            }
+        if base == "en":
+            return {
+                "status": "match",
+                "label": "通用英语",
+                "suspicious": False,
+                "mismatch": False,
+                "detail": f"IP 归属 {cc}，使用国际通用商务英语 ({primary})",
+            }
+        return {
+            "status": "mismatch",
+            "label": f"语言跨区 ({cc} IP·{primary})",
+            "suspicious": False,
+            "mismatch": True,
+            "detail": f"IP 归属 {cc}，但浏览器主语言为 {primary}",
+        }
+
+    if base == "en" or (region and region == cc):
+        return {
+            "status": "match",
+            "label": "语言正常",
+            "suspicious": False,
+            "mismatch": False,
+            "detail": f"IP 归属 {cc}，浏览器语言 {primary}",
+        }
+
+    return {
+        "status": "collected",
+        "label": "已采集语言",
+        "suspicious": False,
+        "mismatch": False,
+        "detail": f"IP 归属 {cc}，浏览器语言 {primary}",
+    }
 
 
 def detect_browser(ua: str) -> str:
@@ -383,6 +834,9 @@ def evaluate_high_intent(
     session: dict[str, Any],
     intel: dict[str, Any],
     disguised_warning: bool,
+    locale_check: dict[str, Any] | None = None,
+    lang_info: dict[str, Any] | None = None,
+    sec_fetch_mode: str = "",
 ) -> tuple[bool, int, list[str]]:
     """
     Score a real human session purely from server logs to surface high-intent
@@ -396,6 +850,7 @@ def evaluate_high_intent(
     unique_paths = session.get("unique_paths", set())
     product_paths = session.get("product_paths", set())
     channels = session.get("channels", set())
+    locale_mismatch = bool(locale_check and locale_check.get("mismatch"))
 
     if session.get("hit_conversion_path"):
         score += 3
@@ -416,9 +871,16 @@ def evaluate_high_intent(
         score += 1
         reasons.append("搜索/AI主动引荐")
 
-    if intel.get("clean_level") == "clean" and intel.get("broadcast_code") != "broadcast":
+    if intel.get("clean_level") == "clean" and intel.get("broadcast_code") != "broadcast" and not locale_mismatch:
         score += 1
         reasons.append("干净原生住宅/商宽IP")
+
+    if locale_check and locale_check.get("status") == "match" and sec_fetch_mode == "navigate":
+        primary = (lang_info or {}).get("primary") or ""
+        score += 1
+        reasons.append(f"真实浏览器语言一致 ({primary})" if primary else "真实浏览器语言一致")
+    elif locale_mismatch:
+        score = max(0, score - 1)
 
     return (score >= 3, score, reasons)
 
@@ -477,6 +939,8 @@ class OfflineGeoAsn:
             "country": country_zh,
             "country_code": country_code,
             "city": city,
+            "timezone": SINGLE_TZ_BY_COUNTRY.get(country_code, ""),
+            "tz_offset_sec": None,
             "asn": asn_num,
             "org": asn_org,
             "isp": asn_org,
@@ -777,6 +1241,12 @@ class IpIntelService:
                 data["country"] = str(loc_obj["country"])
             if data["city"] == "-" and loc_obj.get("city"):
                 data["city"] = str(loc_obj["city"])
+            if loc_obj.get("timezone"):
+                data["timezone"] = str(loc_obj["timezone"]).strip()
+            if loc_obj.get("localtime"):
+                parsed_off = parse_localtime_offset_seconds(str(loc_obj["localtime"]))
+                if parsed_off is not None:
+                    data["tz_offset_sec"] = parsed_off
             data["is_datacenter"] = bool(risk_obj.get("is_datacenter")) or is_datacenter_org_name(data["org"])
             data["is_vpn"] = bool(risk_obj.get("is_vpn"))
             data["is_proxy"] = bool(risk_obj.get("is_proxy"))
@@ -796,6 +1266,12 @@ class IpIntelService:
                     data["country"] = str(ipw["country"])
                 if data["city"] == "-" and ipw.get("city"):
                     data["city"] = str(ipw["city"])
+                tz_obj = ipw.get("timezone") or {}
+                if isinstance(tz_obj, dict):
+                    if tz_obj.get("id"):
+                        data["timezone"] = str(tz_obj["id"]).strip()
+                    if isinstance(tz_obj.get("offset"), int):
+                        data["tz_offset_sec"] = tz_obj["offset"]
                 conn_obj = ipw.get("connection") or {}
                 if conn_obj.get("asn"):
                     data["asn"] = f"AS{conn_obj['asn']}"
@@ -850,6 +1326,15 @@ class IpIntelService:
         out["clean_label"] = c_label
         out["ip_type"] = ip_type
         out["ip_type_code"] = ip_type_code
+        tz_name = str(out.get("timezone") or "").strip()
+        if not tz_name:
+            tz_name = SINGLE_TZ_BY_COUNTRY.get(str(out.get("country_code") or "").upper(), "")
+            out["timezone"] = tz_name
+        out["current_local_time"] = format_visitor_local_time(
+            time.time(),
+            tz_name,
+            out.get("tz_offset_sec") if isinstance(out.get("tz_offset_sec"), int) else None,
+        )
         return out
 
 
@@ -937,6 +1422,7 @@ def query_live_data(
 
         ts_str = entry.ts_bjt.strftime("%H:%M:%S")
         ts_epoch = entry.ts_bjt.timestamp()
+        ev_lang = rep.parse_accept_language(entry.accept_lang)
 
         events.append(
             {
@@ -951,6 +1437,10 @@ def query_live_data(
                 "device": device,
                 "os": os_name,
                 "browser": browser,
+                "lang_primary": ev_lang["primary"] if ev_lang["captured"] else "",
+                "lang_label": ev_lang["label"] if ev_lang["captured"] else "",
+                "sec_fetch_site": entry.sec_fetch_site,
+                "sec_fetch_mode": entry.sec_fetch_mode,
                 "source": source_label,
                 "channel": channel,
                 "ua": entry.ua[:220],
@@ -976,6 +1466,9 @@ def query_live_data(
                 "os": os_name,
                 "browser": browser,
                 "ua": entry.ua[:220],
+                "accept_lang": entry.accept_lang,
+                "sec_fetch_site": entry.sec_fetch_site,
+                "sec_fetch_mode": entry.sec_fetch_mode,
                 "sources": Counter(),
                 "channels": set(),
                 "unique_paths": set(),
@@ -993,6 +1486,19 @@ def query_live_data(
             sess["product_paths"].add(entry.clean_path)
         if rep.is_high_intent_path(entry.clean_path) or detail_label == "规格书下载":
             sess["hit_conversion_path"] = True
+        if entry.accept_lang:
+            if not sess["accept_lang"] or (sess["accept_lang"] == "-" and entry.accept_lang != "-"):
+                sess["accept_lang"] = entry.accept_lang
+            elif entry.accept_lang != "-" and ts_epoch >= sess["last_ts"]:
+                sess["accept_lang"] = entry.accept_lang
+        if entry.sec_fetch_site:
+            if not sess["sec_fetch_site"] or (sess["sec_fetch_site"] == "-" and entry.sec_fetch_site != "-"):
+                sess["sec_fetch_site"] = entry.sec_fetch_site
+        if entry.sec_fetch_mode:
+            if not sess["sec_fetch_mode"] or (sess["sec_fetch_mode"] == "-" and entry.sec_fetch_mode != "-"):
+                sess["sec_fetch_mode"] = entry.sec_fetch_mode
+            elif entry.sec_fetch_mode == "navigate":
+                sess["sec_fetch_mode"] = "navigate"
         if ts_epoch >= sess["last_ts"]:
             sess["last_ts"] = ts_epoch
             sess["last_time"] = ts_str
@@ -1029,17 +1535,43 @@ def query_live_data(
     high_intent_count = 0
     for s in sorted_sessions:
         intel = intel_map.get(s["ip"]) or intel_svc.get_fast(s["ip"])
-        disguised_warning = False
-        if s["category"] == "human" and (
-            intel.get("is_datacenter")
-            or intel.get("is_vpn")
-            or intel.get("is_proxy")
-            or intel.get("is_tor")
-            or (isinstance(intel.get("risk_score"), (int, float)) and intel["risk_score"] >= 60)
-        ):
-            disguised_warning = True
+        lang_info = rep.parse_accept_language(s["accept_lang"])
+        locale_check = evaluate_locale_consistency(
+            country_code=str(intel.get("country_code") or ""),
+            lang_info=lang_info,
+            sec_fetch_mode=s["sec_fetch_mode"],
+            sec_fetch_site=s["sec_fetch_site"],
+            browser=s["browser"],
+            category=s["category"],
+        )
+        local_time = format_visitor_local_time(
+            s["last_ts"],
+            str(intel.get("timezone") or ""),
+            intel.get("tz_offset_sec") if isinstance(intel.get("tz_offset_sec"), int) else None,
+        )
 
-        high_intent, intent_score, intent_reasons = evaluate_high_intent(s, intel, disguised_warning)
+        disguised_reasons: list[str] = []
+        if s["category"] == "human":
+            if (
+                intel.get("is_datacenter")
+                or intel.get("is_vpn")
+                or intel.get("is_proxy")
+                or intel.get("is_tor")
+                or (isinstance(intel.get("risk_score"), (int, float)) and intel["risk_score"] >= 60)
+            ):
+                disguised_reasons.append("机房/代理疑似伪装")
+            if locale_check.get("suspicious"):
+                disguised_reasons.append(locale_check["label"])
+        disguised_warning = bool(disguised_reasons)
+
+        high_intent, intent_score, intent_reasons = evaluate_high_intent(
+            s,
+            intel,
+            disguised_warning,
+            locale_check=locale_check,
+            lang_info=lang_info,
+            sec_fetch_mode=s["sec_fetch_mode"],
+        )
         if high_intent:
             high_intent_count += 1
         if category_filter == "high_intent" and not high_intent:
@@ -1053,16 +1585,22 @@ def query_live_data(
                 "category": s["category"],
                 "category_detail": s["category_detail"],
                 "disguised_warning": disguised_warning,
+                "disguised_reasons": disguised_reasons,
                 "high_intent": high_intent,
                 "intent_score": intent_score,
                 "intent_reasons": intent_reasons,
                 "last_time": s["last_time"],
+                "local_time": local_time,
                 "hits": s["hits"],
                 "latest_status": latest_status,
                 "device": s["device"],
                 "os": s["os"],
                 "browser": s["browser"],
                 "ua": s["ua"],
+                "lang": lang_info,
+                "locale_check": locale_check,
+                "sec_fetch_site": s["sec_fetch_site"],
+                "sec_fetch_mode": s["sec_fetch_mode"],
                 "source": primary_source,
                 "latest_path": s["trail"][-1]["path"] if s["trail"] else "/",
                 "trail": list(reversed(s["trail"])),
@@ -1073,7 +1611,13 @@ def query_live_data(
             break
 
     for ev in recent_events:
-        ev["intel"] = intel_map.get(ev["ip"]) or intel_svc.get_fast(ev["ip"])
+        ev_intel = intel_map.get(ev["ip"]) or intel_svc.get_fast(ev["ip"])
+        ev["intel"] = ev_intel
+        ev["local_time"] = format_visitor_local_time(
+            ev["ts"],
+            str(ev_intel.get("timezone") or ""),
+            ev_intel.get("tz_offset_sec") if isinstance(ev_intel.get("tz_offset_sec"), int) else None,
+        )
 
     return {
         "domain": domain,
@@ -1238,8 +1782,9 @@ def render_live_ui_html(
   .st-4xx {{ background:#FEF3C7; color:#92400E; }}
   .st-5xx {{ background:#FEE2E2; color:#B91C1C; }}
   .muted {{ color:var(--muted); font-size:12px; }}
-  .trail-box {{ margin-top:8px; background:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:8px 10px; font-size:12px; }}
-  .trail-row {{ display:flex; gap:10px; align-items:center; padding:3px 0; border-bottom:1px dashed #E2E8F0; }}
+  .trail-box {{ margin:0; background:#F8FAFC; border:1px solid #E2E8F0; border-left:3px solid var(--accent); border-radius:6px; padding:10px 12px; font-size:12px; }}
+  .trail-tr td {{ background:#FAFBFD; padding-top:4px; padding-bottom:12px; }}
+  .trail-row {{ display:flex; gap:12px; align-items:center; padding:4px 0; border-bottom:1px dashed #E2E8F0; }}
   .trail-row:last-child {{ border-bottom:none; }}
   .manual-res {{ background:#FFF; border:1px solid #CBD5E1; border-left:4px solid var(--accent); border-radius:8px; padding:12px 16px; margin-bottom:14px; display:none; }}
   .trunc-warn {{ background:#FFFBEB; border:1px solid #FCD34D; color:#92400E; border-radius:8px; padding:8px 14px; margin-bottom:12px; font-size:12.5px; display:none; }}
@@ -1358,7 +1903,7 @@ def render_live_ui_html(
     document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
   }}
 
-  function catBadge(cat, detail, disguised, highIntent, reasons) {{
+  function catBadge(cat, detail, disguised, highIntent, reasons, disguisedReasons) {{
     const map = {{
       human: ['t-human', '🟢 真人'],
       human_other: ['t-neutral', '⚪ ' + detail],
@@ -1373,12 +1918,42 @@ def render_live_ui_html(
       out += '<span class="tag t-intent"' + tip + '>🔥 高意向</span>';
     }}
     if (disguised) {{
-      out += '<span class="tag t-warn">⚠️ 机房/代理疑似伪装</span>';
+      const dTxt = (disguisedReasons && disguisedReasons.length) ? disguisedReasons.join(' + ') : '机房/代理疑似伪装';
+      out += '<span class="tag t-warn">⚠️ ' + esc(dTxt) + '</span>';
     }}
     if (highIntent && reasons && reasons.length) {{
       out += '<div class="muted">' + esc(reasons.slice(0, 2).join(' · ')) + '</div>';
     }}
     return out;
+  }}
+
+  function localTimeHtml(lt) {{
+    if (!lt || !lt.local_time) return '';
+    const title = [lt.timezone, lt.utc_offset, lt.local_datetime].filter(Boolean).join(' · ');
+    return '<div class="muted" title="' + esc(title) + '">' + esc(lt.period_label) + ' 当地 ' + esc(lt.local_time) + ' (' + esc(lt.utc_offset) + ')</div>';
+  }}
+
+  function localeHtml(lang, lc, fetchMode) {{
+    if (!lang || !lang.captured) return '';
+    const parts = [];
+    if (lang.present) {{
+      parts.push('<span class="tag t-neutral" title="' + esc(lang.raw || '') + '">🌐 ' + esc(lang.label || lang.primary) + '</span>');
+    }} else {{
+      parts.push('<span class="tag t-risk">⚠️ 缺失语言头</span>');
+    }}
+    if (lc && lc.label) {{
+      if (lc.status === 'match') {{
+        parts.push('<span class="tag t-clean" title="' + esc(lc.detail || '') + '">✓ ' + esc(lc.label) + '</span>');
+      }} else if (lc.status === 'mismatch') {{
+        parts.push('<span class="tag t-warn" title="' + esc(lc.detail || '') + '">⚠️ ' + esc(lc.label) + '</span>');
+      }} else if (lc.status === 'missing_fetch') {{
+        parts.push('<span class="tag t-risk" title="' + esc(lc.detail || '') + '">🔴 ' + esc(lc.label) + '</span>');
+      }}
+    }}
+    if (fetchMode && fetchMode !== '-' && lc && lc.status !== 'missing_fetch') {{
+      parts.push('<span class="muted" style="font-size:11px;">fetch:' + esc(fetchMode) + '</span>');
+    }}
+    return '<div style="margin-top:4px;">' + parts.join('') + '</div>';
   }}
 
   function intelBadges(intel) {{
@@ -1415,16 +1990,23 @@ def render_live_ui_html(
         container.innerHTML = '<div style="padding:36px;text-align:center;color:#64748B;">当前时间窗口与筛选条件下暂无访客记录，可切换时间范围（如「最近 2 小时」或「今日」）。</div>';
         return;
       }}
-      let h = '<table><thead><tr><th>最近活跃</th><th>访客类型</th><th>IP 与归属地</th><th>IP 体检（干净度 / 机房 / 广播）</th><th>设备与系统</th><th>来源 / 最近访问页</th><th>操作</th></tr></thead><tbody>';
+      let h = '<table><thead><tr><th>最近活跃</th><th>访客类型</th><th>IP / 归属地 / 当地时间</th><th>IP 体检（干净度 / 机房 / 广播）</th><th>设备 / 浏览器语言</th><th>来源 / 最近访问页</th><th>操作</th></tr></thead><tbody>';
       for (const s of rows) {{
         const key = s.ip + '|' + s.category;
         const intel = s.intel || {{}};
         const loc = intel.city && intel.city !== '-' ? (intel.country + ' · ' + intel.city) : (intel.country || 'Unknown');
         const isOpen = state.expanded.has(key);
-        const trailHtml = isOpen ? (
-          '<div class="trail-box"><div><strong>完整访问轨迹（最近 ' + s.trail.length + ' 条）</strong> · <span class="muted">' + esc(s.ua) + '</span></div>' +
-          s.trail.map(t => '<div class="trail-row"><span class="mono muted">' + esc(t.time) + '</span>' + statusBadge(t.status) + '<span class="mono" style="word-break:break-all;">' + esc(t.path) + '</span><span class="muted">' + esc(t.source) + '</span></div>').join('') +
-          '</div>'
+        const hdrMeta = [];
+        if (s.lang && s.lang.captured) hdrMeta.push('Accept-Language: ' + (s.lang.raw || '-'));
+        if (s.sec_fetch_site || s.sec_fetch_mode) hdrMeta.push('Sec-Fetch: ' + (s.sec_fetch_site || '-') + ' / ' + (s.sec_fetch_mode || '-'));
+        if (s.local_time && s.local_time.timezone) hdrMeta.push('时区: ' + s.local_time.timezone + ' (' + s.local_time.utc_offset + ')');
+        const metaLine = hdrMeta.length ? ('<div class="muted" style="margin-top:2px;">' + esc(hdrMeta.join(' · ')) + '</div>') : '';
+        const trailRowHtml = isOpen ? (
+          '<tr class="trail-tr"><td colspan="7"><div class="trail-box">' +
+          '<div><strong>完整访问轨迹（最近 ' + s.trail.length + ' 条）</strong> · <span class="muted">' + esc(s.ua) + '</span></div>' +
+          metaLine +
+          s.trail.map(t => '<div class="trail-row"><span class="mono muted" style="white-space:nowrap;">' + esc(t.time) + '</span>' + statusBadge(t.status) + '<span class="mono" style="word-break:break-all;flex:1;">' + esc(t.path) + '</span><span class="muted" style="white-space:nowrap;">' + esc(t.source) + '</span></div>').join('') +
+          '</div></td></tr>'
         ) : '';
         const copyBtn = (s.category === 'scanner' || s.disguised_warning || intel.clean_level === 'risk')
           ? ' <button class="btn-sm" data-copy-block="' + esc(s.ip) + '" title="复制只读封禁规则（CF表达式与Nginx deny）">复制封禁</button>'
@@ -1432,17 +2014,17 @@ def render_live_ui_html(
 
         h += '<tr>' +
           '<td class="mono" style="white-space:nowrap;"><strong>' + esc(s.last_time) + '</strong><div class="muted">' + s.hits + ' 次 · ' + statusBadge(s.latest_status || 200) + '</div></td>' +
-          '<td>' + catBadge(s.category, s.category_detail, s.disguised_warning, s.high_intent, s.intent_reasons) + '</td>' +
-          '<td><div class="mono"><strong>' + esc(s.ip) + '</strong></div><div class="muted">' + esc(loc) + '</div></td>' +
+          '<td>' + catBadge(s.category, s.category_detail, s.disguised_warning, s.high_intent, s.intent_reasons, s.disguised_reasons) + '</td>' +
+          '<td><div class="mono"><strong>' + esc(s.ip) + '</strong></div><div class="muted">' + esc(loc) + '</div>' + localTimeHtml(s.local_time) + '</td>' +
           '<td>' + intelBadges(intel) + '</td>' +
-          '<td>' + deviceText(s.device, s.os, s.browser) + '</td>' +
-          '<td style="max-width:340px;"><div class="muted">' + esc(s.source) + '</div><div class="mono" style="word-break:break-all;">' + esc(s.latest_path) + '</div>' + trailHtml + '</td>' +
+          '<td>' + deviceText(s.device, s.os, s.browser) + localeHtml(s.lang, s.locale_check, s.sec_fetch_mode) + '</td>' +
+          '<td style="max-width:340px;"><div class="muted">' + esc(s.source) + '</div><div class="mono" style="word-break:break-all;">' + esc(s.latest_path) + '</div></td>' +
           '<td style="white-space:nowrap;">' +
             '<button class="btn-sm" data-trail-key="' + esc(key) + '">' + (isOpen ? '收起' : '轨迹') + '</button> ' +
             '<button class="btn-sm' + (intel.deep_checked ? '' : ' red') + '" data-inspect-ip="' + esc(s.ip) + '">' + (intel.deep_checked ? '体检' : '深度体检') + '</button>' +
             copyBtn +
           '</td>' +
-          '</tr>';
+          '</tr>' + trailRowHtml;
       }}
       h += '</tbody></table>';
       container.innerHTML = h;
@@ -1452,15 +2034,16 @@ def render_live_ui_html(
         container.innerHTML = '<div style="padding:36px;text-align:center;color:#64748B;">当前条件下暂无请求流水。</div>';
         return;
       }}
-      let h = '<table><thead><tr><th>时间</th><th>分类</th><th>IP 与国家</th><th>IP 属性</th><th>设备</th><th>状态</th><th>访问路径</th></tr></thead><tbody>';
+      let h = '<table><thead><tr><th>时间</th><th>分类</th><th>IP / 国家 / 当地</th><th>IP 属性</th><th>设备与语言</th><th>状态</th><th>访问路径</th></tr></thead><tbody>';
       for (const e of rows) {{
         const intel = e.intel || {{}};
+        const langChip = e.lang_primary ? ('<div class="muted">🌐 ' + esc(e.lang_label || e.lang_primary) + '</div>') : '';
         h += '<tr>' +
           '<td class="mono" style="white-space:nowrap;">' + esc(e.time) + '</td>' +
-          '<td>' + catBadge(e.category, e.category_detail, false, false, null) + '</td>' +
-          '<td><span class="mono">' + esc(e.ip) + '</span><div class="muted">' + esc(intel.country || '') + '</div></td>' +
+          '<td>' + catBadge(e.category, e.category_detail, false, false, null, null) + '</td>' +
+          '<td><span class="mono">' + esc(e.ip) + '</span><div class="muted">' + esc(intel.country || '') + '</div>' + localTimeHtml(e.local_time) + '</td>' +
           '<td>' + intelBadges(intel) + '</td>' +
-          '<td>' + deviceText(e.device, e.os, e.browser) + '</td>' +
+          '<td>' + deviceText(e.device, e.os, e.browser) + langChip + '</td>' +
           '<td>' + statusBadge(e.status) + '</td>' +
           '<td class="mono" style="word-break:break-all;max-width:360px;">' + esc(e.path) + '<div class="muted">' + esc(e.source) + '</div></td>' +
           '</tr>';
@@ -1561,6 +2144,7 @@ def render_live_ui_html(
         ' · 移动蜂窝: ' + (intel.is_mobile ? '是' : '否') +
         ' · 注册国(RDAP): ' + esc(intel.rdap_country || '未知') +
         ' · 定位国: ' + esc(intel.country_code || '未知') +
+        (intel.timezone ? (' · 时区: ' + esc(intel.timezone) + (intel.current_local_time && intel.current_local_time.local_time ? (' (' + esc(intel.current_local_time.utc_offset) + ' · 当地 ' + esc(intel.current_local_time.local_time) + ' ' + esc(intel.current_local_time.period_label) + ')') : '')) : '') +
         ' · 数据源: ' + esc(intel.source || '-') +
       '</div>' +
       crossHtml;

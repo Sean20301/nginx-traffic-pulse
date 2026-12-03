@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![Zero Frontend JS](https://img.shields.io/badge/Frontend%20JS-0%20B-0F766E.svg)](#为什么选择-nginx-traffic-pulse)
-[![Version](https://img.shields.io/badge/Version-1.0.0-C8102E.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.1.0-C8102E.svg)](CHANGELOG.md)
 
 ---
 
@@ -18,7 +18,7 @@
 - **被监控站点前台 0 B 新增 JS**：不装 CMS 插件、不改主题代码、不写业务 MySQL / Redis。
 - **反伪造爬虫精准降噪**：先判安全扫描与跨厂商 UA 轮换，彻底杜绝恶意扫描器伪造 `GPTBot` / `Googlebot` / `ClaudeBot` UA 触发 `403` 误报告警。
 - **全中文多站统一看板 + 实时流**：一处入口统管所有站点的历史报表、健康状态灯、7 天 AI 爬虫/引荐对比与秒级访客轨迹。
-- **混合 IP 深度体检**：离线 DB-IP City & ASN 毫秒初判 + SSRF 安全 HTTPS-only 在线深检（机房 / VPN / 代理 / Tor / 风险分 / RIR RDAP 原生 vs 广播 IP）+ WAL SQLite 7 天缓存。
+- **混合 IP 深度体检与真实客户画像（v1.1.0+）**：离线 DB-IP City & ASN 毫秒初判 + SSRF 安全 HTTPS-only 在线深检（机房 / VPN / 代理 / Tor / 风险分 / RIR RDAP 原生 vs 广播 IP / **IANA 当地时区与昼夜作息**）+ 可选零 JS 扩展日志格式（**`Accept-Language` × IP 地域一致性核验 & `Sec-Fetch` 伪装检测**）+ WAL SQLite 7 天缓存。
 - **生产级最小权限沙箱**：专用无登录系统用户 + `ProtectSystem=strict` + `NoNewPrivileges=yes` + 仅只读 `CAP_DAC_READ_SEARCH`，与业务站点完全隔离。
 
 ---

@@ -355,6 +355,59 @@ class TestTrafficReport(unittest.TestCase):
         self.assertIn("</script>\n<style id=\"ntp-portal-nav-css\">", result)
         self.assertTrue(result.endswith("</body></html>"))
 
+    def test_extended_log_format_and_accept_language_parsing(self) -> None:
+        legacy = rep.parse_log_line(
+            '198.51.100.10 - - [02/Dec/2026:03:00:00 +0000] "GET /products/demo/ HTTP/2.0" 200 12000 "https://www.google.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"'
+        )
+        self.assertIsNotNone(legacy)
+        self.assertEqual(legacy.accept_lang, "")
+        self.assertEqual(legacy.sec_fetch_site, "")
+        self.assertEqual(legacy.sec_fetch_mode, "")
+        self.assertFalse(rep.parse_accept_language(legacy.accept_lang)["captured"])
+
+        ext = rep.parse_log_line(
+            '198.51.100.11 - - [02/Dec/2026:03:01:00 +0000] "GET /products/demo/ HTTP/2.0" 200 12000 "https://www.google.com/" "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1) Safari/604.1" "fr;q=0.5, ar-sa;q=0.95, en-US;q=0.8" "cross-site" "navigate"'
+        )
+        self.assertIsNotNone(ext)
+        self.assertEqual(ext.sec_fetch_site, "cross-site")
+        self.assertEqual(ext.sec_fetch_mode, "navigate")
+        lang = rep.parse_accept_language(ext.accept_lang)
+        self.assertTrue(lang["captured"])
+        self.assertTrue(lang["present"])
+        self.assertEqual(lang["primary"], "ar-SA")
+        self.assertEqual(lang["base"], "ar")
+        self.assertEqual(lang["region"], "SA")
+        self.assertIn("阿拉伯语", lang["label"])
+        self.assertEqual(lang["tags"][:3], ["ar-SA", "en-US", "fr"])
+
+        missing = rep.parse_accept_language("-")
+        self.assertTrue(missing["captured"])
+        self.assertFalse(missing["present"])
+        self.assertEqual(missing["primary"], "-")
+
+    def test_email_report_includes_language_table_only_when_captured(self) -> None:
+        window = rep.compute_period_window("daily", ref_date_bjt=dt.date(2026, 12, 3))
+        geo = rep.GeoLookup(None)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ext_log = os.path.join(tmpdir, "ext.log")
+            with open(ext_log, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '198.51.100.20 - - [02/Dec/2026:04:00:00 +0000] "GET /products/demo/ HTTP/2.0" 200 18000 "https://www.google.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "ar-SA,ar;q=0.9,en;q=0.8" "cross-site" "navigate"\n'
+                )
+            cur, prev = rep.analyze_logs([ext_log], window, set(rep.DEFAULT_INTERNAL_IPS))
+            _sub, body = rep.render_email_html(window, cur, prev, geo, None, False)
+            self.assertIn("访客浏览器主语言（Top 10）", body)
+            self.assertIn("ar-SA · 阿拉伯语", body)
+
+            legacy_log = os.path.join(tmpdir, "legacy.log")
+            with open(legacy_log, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '198.51.100.21 - - [02/Dec/2026:04:00:00 +0000] "GET /products/demo/ HTTP/2.0" 200 18000 "https://www.google.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n'
+                )
+            cur2, prev2 = rep.analyze_logs([legacy_log], window, set(rep.DEFAULT_INTERNAL_IPS))
+            _sub2, body2 = rep.render_email_html(window, cur2, prev2, geo, None, False)
+            self.assertNotIn("访客浏览器主语言（Top 10）", body2)
+
 
 if __name__ == "__main__":
     unittest.main()

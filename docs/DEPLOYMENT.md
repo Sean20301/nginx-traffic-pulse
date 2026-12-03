@@ -2,9 +2,16 @@
 
 本指南适用于 Debian 12/13、Ubuntu 22.04/24.04（兼容原生 Nginx 与宝塔面板环境）。
 
-## 1. 前置检查：确保 Nginx 还原真实访客 IP
+## 1. 前置检查：还原真实访客 IP 与可选扩展日志格式
 
-若网站接入 Cloudflare 或其他 CDN，请确保 Nginx 已在 `http {}` 中正确配置 `set_real_ip_from` 与 `real_ip_header CF-Connecting-IP;`（或对应 CDN 的真实 IP 请求头），否则访问日志中的 `$remote_addr` 将是 CDN 节点 IP。
+1. **真实访客 IP**：若网站接入 Cloudflare 或其他 CDN，请确保 Nginx 已在 `http {}` 中正确配置 `set_real_ip_from` 与 `real_ip_header CF-Connecting-IP;`（或对应 CDN 的真实 IP 请求头），否则访问日志中的 `$remote_addr` 将是 CDN 节点 IP。
+2. **可选启用扩展日志格式（v1.1.0+ 推荐，前台仍为 0 B JS）**：
+   - 将 `deploy/nginx-log-format.conf.example` 复制到 Nginx `http {}` 包含目录（原生 Nginx 放 `/etc/nginx/conf.d/00-ntp-log-format.conf`，宝塔面板放 `/www/server/panel/vhost/nginx/0.ntp_log_format.conf`）；
+   - 在需要识别「浏览器语言 × IP 地域一致性」与「缺失 `Sec-Fetch` 伪装脚本」的站点 `server {}` 中，将 `access_log` 改为：
+     ```nginx
+     access_log /var/log/nginx/example.com.log ntp_extended;
+     ```
+   - 该格式仅在标准 `combined` 末尾追加 3 个原生 HTTP 请求头，**完全向后兼容 `goaccess --log-format=COMBINED` 与历史归档日志**；不启用的站点也会自动平滑降级，零报错。
 
 ## 2. 安装依赖与程序
 

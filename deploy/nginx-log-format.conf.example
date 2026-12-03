@@ -1,0 +1,20 @@
+# Optional extended Nginx access log format for Nginx Traffic Pulse (v1.1.0+)
+# ===========================================================================
+# Strictly backward-compatible with standard Nginx `combined` format and
+# `goaccess --log-format=COMBINED`: appends 3 native HTTP request headers
+# (0 B frontend JS) to enable browser Accept-Language & Sec-Fetch verification.
+#
+# Placement:
+#   - Standard Nginx : /etc/nginx/conf.d/00-ntp-log-format.conf (inside http {})
+#   - Baota Panel    : /www/server/panel/vhost/nginx/0.ntp_log_format.conf
+#
+# Usage inside a monitored site's `server {}` block:
+#   access_log /var/log/nginx/example.com.log ntp_extended;
+#
+# Test and reload safely:
+#   sudo nginx -t && sudo nginx -s reload
+
+log_format ntp_extended '$remote_addr - $remote_user [$time_local] "$request" '
+                        '$status $body_bytes_sent "$http_referer" '
+                        '"$http_user_agent" "$http_accept_language" '
+                        '"$http_sec_fetch_site" "$http_sec_fetch_mode"';

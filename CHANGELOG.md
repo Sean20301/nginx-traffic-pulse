@@ -5,6 +5,20 @@ All notable changes to **Nginx Traffic Pulse** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-03
+
+### Added
+- **Visitor Local Timezone & Daypart Context (`src/live_monitor.py`)**:
+  - Extracts IANA `timezone` and UTC offset from `api.ipquery.io` and `ipwho.is` during deep checks (persisted in SQLite WAL cache), with instant offline timezone lookup for single-timezone countries.
+  - Uses Python built-in `zoneinfo.ZoneInfo` (DST-aware, zero third-party deps, with clean UTC-offset fallback on tzdata-less systems) to render visitor local time, UTC offset, and work/evening/morning/night daypart indicators in the live monitor & manual IP check panel.
+- **Zero-JS Browser Language & `Sec-Fetch` Verification (`src/traffic_report.py`, `src/live_monitor.py`)**:
+  - Backward-compatible extended Nginx log parsing (`LOG_LINE_RE`) supporting optional trailing `"$http_accept_language" "$http_sec_fetch_site" "$http_sec_fetch_mode"` fields without breaking standard `combined` logs or `goaccess --log-format=COMBINED`.
+  - BCP-47 `Accept-Language` parser (`parse_accept_language`) with q-value priority ranking and localized language labels.
+  - Cross-validation engine (`evaluate_locale_consistency`): detects IP-country vs. browser-language match, international business English exemption, cross-border language mismatch (e.g. non-Chinese IP using `zh-CN`), and missing `Accept-Language` / `Sec-Fetch-*` headers on spoofed modern browsers.
+  - Enhanced high-intent buyer scoring (`evaluate_high_intent`) and disguised-visitor warning reasons.
+  - Optional Top-10 Browser Language distribution table in HTML email briefings (auto-hidden when parsing legacy combined logs).
+- **Nginx Extended Log Template**: Added `deploy/nginx-log-format.conf.example` (`log_format ntp_extended`) and deployment instructions in `docs/DEPLOYMENT.md`.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added

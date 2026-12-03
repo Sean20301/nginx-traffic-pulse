@@ -392,6 +392,141 @@ class TestLiveMonitor(unittest.TestCase):
             rep.send_report_email(cfg, "to@example.com", "sub", "<b>ok</b>", retries=3, retry_delays=(0.0, 0.0))
         self.assertEqual(calls["n"], 2)
 
+    def test_timezone_local_time_and_deep_check_extraction(self) -> None:
+        ts = dt.datetime(2026, 12, 3, 11, 20, 0, tzinfo=dt.timezone.utc).timestamp()
+        riyadh = lm.format_visitor_local_time(ts, "Asia/Riyadh", 10800)
+        self.assertEqual(riyadh["local_time"], "14:20")
+        self.assertEqual(riyadh["utc_offset"], "UTC+3")
+        self.assertEqual(riyadh["period_code"], "work")
+
+        la = lm.format_visitor_local_time(ts, "America/Los_Angeles", -28800)
+        self.assertEqual(la["local_time"], "03:20")
+        self.assertEqual(la["utc_offset"], "UTC-8")
+        self.assertEqual(la["period_code"], "night")
+
+        india = lm.format_visitor_local_time(ts, "Asia/Kolkata", 19800)
+        self.assertEqual(india["local_time"], "16:50")
+        self.assertEqual(india["utc_offset"], "UTC+5:30")
+
+        ref_utc = dt.datetime(2026, 12, 3, 2, 50, 44, tzinfo=dt.timezone.utc)
+        self.assertEqual(lm.parse_localtime_offset_seconds("2026-12-02T18:50:44", ref_utc=ref_utc), -28800)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir, "c.db"))
+            riyadh_now = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S")
+            fake_ipq = {
+                "ip": "203.0.113.50",
+                "isp": {"asn": "AS25019", "org": "Example Telecom", "isp": "Example ISP"},
+                "location": {
+                    "country": "Saudi Arabia",
+                    "country_code": "SA",
+                    "city": "Riyadh",
+                    "timezone": "Asia/Riyadh",
+                    "localtime": riyadh_now,
+                },
+                "risk": {"is_datacenter": False, "is_vpn": False, "is_proxy": False, "is_tor": False, "is_mobile": True, "risk_score": 0},
+            }
+            fake_rdap = {"country": "SA", "name": "EXAMPLE-SA"}
+            with mock.patch.object(lm, "is_valid_public_ip", return_value=True), mock.patch.object(
+                svc, "_http_get_json", side_effect=[fake_ipq, fake_rdap]
+            ):
+                res = svc.deep_check("203.0.113.50", force=True)
+            self.assertEqual(res["timezone"], "Asia/Riyadh")
+            self.assertEqual(res["current_local_time"]["utc_offset"], "UTC+3")
+
+            fake_ipwho = {
+                "success": True,
+                "country": "United States",
+                "country_code": "US",
+                "city": "Los Angeles",
+                "timezone": {"id": "America/Los_Angeles", "offset": -28800, "utc": "-08:00"},
+                "connection": {"asn": 64512, "org": "Example Broadband", "isp": "Example Broadband"},
+            }
+            with mock.patch.object(lm, "is_valid_public_ip", return_value=True), mock.patch.object(
+                svc, "_http_get_json", side_effect=[None, fake_ipwho, {"country": "US", "name": "EXAMPLE-US"}]
+            ):
+                res2 = svc.deep_check("203.0.113.51", force=True)
+            self.assertEqual(res2["timezone"], "America/Los_Angeles")
+            self.assertEqual(res2["tz_offset_sec"], -28800)
+            self.assertEqual(res2["current_local_time"]["utc_offset"], "UTC-8")
+
+    def test_locale_consistency_and_missing_headers_detection(self) -> None:
+        now_utc = dt.datetime.now(dt.timezone.utc).strftime("%d/%b/%Y:%H:%M:%S +0000")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir, "c.db"))
+            svc.save_cache(
+                "203.0.113.1",
+                {
+                    "ip": "203.0.113.1", "country": "沙特阿拉伯", "country_code": "SA", "city": "Riyadh",
+                    "timezone": "Asia/Riyadh", "tz_offset_sec": 10800,
+                    "is_datacenter": False, "is_vpn": False, "is_proxy": False, "is_tor": False,
+                    "is_mobile": True, "risk_score": 0, "rdap_country": "SA", "deep_checked": True, "source": "ipquery.io+RDAP",
+                },
+            )
+            svc.save_cache(
+                "203.0.113.2",
+                {
+                    "ip": "203.0.113.2", "country": "沙特阿拉伯", "country_code": "SA", "city": "Jeddah",
+                    "timezone": "Asia/Riyadh", "tz_offset_sec": 10800,
+                    "is_datacenter": False, "is_vpn": False, "is_proxy": False, "is_tor": False,
+                    "is_mobile": False, "risk_score": 0, "rdap_country": "SA", "deep_checked": True, "source": "ipquery.io+RDAP",
+                },
+            )
+            svc.save_cache(
+                "203.0.113.3",
+                {
+                    "ip": "203.0.113.3", "country": "美国", "country_code": "US", "city": "Los Angeles",
+                    "timezone": "America/Los_Angeles", "tz_offset_sec": -28800,
+                    "is_datacenter": False, "is_vpn": False, "is_proxy": False, "is_tor": False,
+                    "is_mobile": False, "risk_score": 0, "rdap_country": "US", "deep_checked": True, "source": "ipquery.io+RDAP",
+                },
+            )
+            svc.save_cache(
+                "203.0.113.4",
+                {
+                    "ip": "203.0.113.4", "country": "阿联酋", "country_code": "AE", "city": "Dubai",
+                    "timezone": "Asia/Dubai", "tz_offset_sec": 14400,
+                    "is_datacenter": False, "is_vpn": False, "is_proxy": False, "is_tor": False,
+                    "is_mobile": False, "risk_score": 0, "rdap_country": "AE", "deep_checked": True, "source": "ipquery.io+RDAP",
+                },
+            )
+
+            log_path = os.path.join(tmpdir, "example.com.log")
+            lines = [
+                f'203.0.113.1 - - [{now_utc}] "GET /products/model-a/ HTTP/2.0" 200 22000 "https://www.google.com/" "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1) Mobile/15E148 Safari/604.1" "ar-SA,ar;q=0.9,en-US;q=0.8" "cross-site" "navigate"',
+                f'203.0.113.1 - - [{now_utc}] "GET /quote/ HTTP/2.0" 200 18000 "https://example.com/" "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1) Mobile/15E148 Safari/604.1" "ar-SA,ar;q=0.9,en-US;q=0.8" "same-origin" "navigate"',
+                f'203.0.113.2 - - [{now_utc}] "GET /products/model-a/ HTTP/2.0" 200 22000 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36" "zh-CN,zh;q=0.9" "none" "navigate"',
+                f'203.0.113.3 - - [{now_utc}] "GET /products/model-a/ HTTP/2.0" 200 22000 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36" "-" "-" "-"',
+                f'203.0.113.4 - - [{now_utc}] "GET /products/model-a/ HTTP/2.0" 200 22000 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36" "en-US,en;q=0.9" "-" "-"',
+            ]
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+
+            res = lm.query_live_data(
+                domain="example.com",
+                window_key="30m",
+                category_filter="all",
+                log_dir=tmpdir,
+                intel_svc=svc,
+                auto_deep_check=False,
+            )
+            by_ip = {s["ip"]: s for s in res["sessions"]}
+            self.assertEqual(by_ip["203.0.113.1"]["locale_check"]["status"], "match")
+            self.assertFalse(by_ip["203.0.113.1"]["disguised_warning"])
+            self.assertTrue(by_ip["203.0.113.1"]["high_intent"])
+            self.assertEqual(by_ip["203.0.113.1"]["local_time"]["utc_offset"], "UTC+3")
+
+            self.assertEqual(by_ip["203.0.113.2"]["locale_check"]["status"], "mismatch")
+            self.assertTrue(by_ip["203.0.113.2"]["locale_check"]["mismatch"])
+
+            self.assertEqual(by_ip["203.0.113.3"]["locale_check"]["status"], "missing_lang")
+            self.assertTrue(by_ip["203.0.113.3"]["disguised_warning"])
+            self.assertFalse(by_ip["203.0.113.3"]["high_intent"])
+
+            self.assertEqual(by_ip["203.0.113.4"]["locale_check"]["status"], "missing_fetch")
+            self.assertTrue(by_ip["203.0.113.4"]["disguised_warning"])
+            self.assertFalse(by_ip["203.0.113.4"]["high_intent"])
+
 
 if __name__ == "__main__":
     unittest.main()

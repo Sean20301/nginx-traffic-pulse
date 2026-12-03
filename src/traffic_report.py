@@ -70,12 +70,71 @@ DEFAULT_INTERNAL_IPS = {
     "::1",
 }
 
-# Standard Nginx combined log regex
+# Standard Nginx combined log regex + optional trailing ntp_extended fields:
+#   "$http_accept_language" "$http_sec_fetch_site" "$http_sec_fetch_mode"
 LOG_LINE_RE = re.compile(
     r'^(?P<ip>\S+)\s+\S+\s+\S+\s+\[(?P<ts>[^\]]+)\]\s+'
     r'"(?P<request>[^"]*)"\s+(?P<status>\d{3})\s+(?P<bytes>\S+)\s+'
     r'"(?P<referer>[^"]*)"\s+"(?P<ua>[^"]*)"'
+    r'(?:\s+"(?P<accept_lang>[^"]*)")?'
+    r'(?:\s+"(?P<sec_fetch_site>[^"]*)")?'
+    r'(?:\s+"(?P<sec_fetch_mode>[^"]*)")?'
 )
+
+LANG_DISPLAY_ZH: dict[str, str] = {
+    "zh-cn": "简体中文",
+    "zh-sg": "简体中文",
+    "zh-hans": "简体中文",
+    "zh-tw": "繁体中文",
+    "zh-hk": "繁体中文",
+    "zh-mo": "繁体中文",
+    "zh-hant": "繁体中文",
+    "zh": "中文",
+    "en": "英语",
+    "ar": "阿拉伯语",
+    "ru": "俄语",
+    "es": "西班牙语",
+    "fr": "法语",
+    "de": "德语",
+    "pt": "葡萄牙语",
+    "tr": "土耳其语",
+    "fa": "波斯语",
+    "uz": "乌兹别克语",
+    "kk": "哈萨克语",
+    "ky": "吉尔吉斯语",
+    "uk": "乌克兰语",
+    "be": "白俄罗斯语",
+    "ja": "日语",
+    "ko": "韩语",
+    "vi": "越南语",
+    "th": "泰语",
+    "id": "印尼语",
+    "ms": "马来语",
+    "hi": "印地语",
+    "ur": "乌尔都语",
+    "bn": "孟加拉语",
+    "sw": "斯瓦希里语",
+    "am": "阿姆哈拉语",
+    "it": "意大利语",
+    "nl": "荷兰语",
+    "pl": "波兰语",
+    "ro": "罗马尼亚语",
+    "el": "希腊语",
+    "az": "阿塞拜疆语",
+    "ka": "格鲁吉亚语",
+    "hy": "亚美尼亚语",
+    "he": "希伯来语",
+    "iw": "希伯来语",
+    "sv": "瑞典语",
+    "nb": "挪威语",
+    "no": "挪威语",
+    "da": "丹麦语",
+    "fi": "芬兰语",
+    "cs": "捷克语",
+    "hu": "匈牙利语",
+    "tl": "菲律宾语",
+    "fil": "菲律宾语",
+}
 
 # 13 official search & generative AI crawlers
 OFFICIAL_CRAWLERS = [
@@ -419,6 +478,134 @@ class LogEntry:
     bytes_sent: int
     referer: str
     ua: str
+    accept_lang: str = ""
+    sec_fetch_site: str = ""
+    sec_fetch_mode: str = ""
+
+
+_BCP47_TAG_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$")
+
+
+def _normalize_bcp47_tag(tag: str) -> str:
+    parts = [p for p in tag.strip().replace("_", "-").split("-") if p]
+    if not parts:
+        return ""
+    out: list[str] = [parts[0].lower()]
+    for sub in parts[1:]:
+        if len(sub) == 2 and sub.isalpha():
+            out.append(sub.upper())
+        elif len(sub) == 4 and sub.isalpha():
+            out.append(sub.title())
+        else:
+            out.append(sub.lower())
+    return "-".join(out)
+
+
+def parse_accept_language(raw: str) -> dict[str, Any]:
+    """
+    Parse an HTTP Accept-Language header from extended Nginx logs.
+    Distinguishes:
+      - raw == "" : log format did not record Accept-Language (captured=False)
+      - raw == "-" : log format recorded it, but client omitted header (captured=True, present=False)
+      - valid header : ranked BCP-47 tags with primary tag, base language, optional region & zh label
+    """
+    if raw is None or raw == "":
+        return {
+            "captured": False,
+            "present": False,
+            "primary": "",
+            "base": "",
+            "region": "",
+            "label": "",
+            "tags": [],
+            "raw": "",
+        }
+    cleaned = raw.strip()
+    if not cleaned or cleaned in ("-", "*"):
+        return {
+            "captured": True,
+            "present": False,
+            "primary": "-",
+            "base": "",
+            "region": "",
+            "label": "未发送语言头",
+            "tags": [],
+            "raw": cleaned or "-",
+        }
+
+    scored: list[tuple[float, int, str]] = []
+    for idx, chunk in enumerate(cleaned.split(",")):
+        item = chunk.strip()
+        if not item:
+            continue
+        parts = [p.strip() for p in item.split(";")]
+        raw_tag = parts[0]
+        if not raw_tag or raw_tag == "*":
+            continue
+        norm_tag = _normalize_bcp47_tag(raw_tag)
+        if not norm_tag or not _BCP47_TAG_RE.match(norm_tag):
+            continue
+        q = 1.0
+        for param in parts[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q = float(param[2:].strip())
+                except ValueError:
+                    q = 0.0
+                break
+        if q <= 0.0:
+            continue
+        scored.append((min(q, 1.0), idx, norm_tag))
+
+    if not scored:
+        return {
+            "captured": True,
+            "present": False,
+            "primary": "-",
+            "base": "",
+            "region": "",
+            "label": "无效语言头",
+            "tags": [],
+            "raw": cleaned[:160],
+        }
+
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    seen: set[str] = set()
+    tags: list[str] = []
+    for _q, _idx, tag in scored:
+        if tag not in seen:
+            seen.add(tag)
+            tags.append(tag)
+            if len(tags) >= 4:
+                break
+
+    primary = tags[0]
+    subtags = primary.split("-")
+    base = subtags[0].lower()
+    region = ""
+    for st in subtags[1:]:
+        if len(st) == 2 and st.isalpha():
+            region = st.upper()
+            break
+
+    primary_lc = primary.lower()
+    zh_name = (
+        LANG_DISPLAY_ZH.get(primary_lc)
+        or (LANG_DISPLAY_ZH.get(f"{base}-{region.lower()}") if region else None)
+        or LANG_DISPLAY_ZH.get(base)
+        or ""
+    )
+    label = f"{primary} · {zh_name}" if zh_name else primary
+    return {
+        "captured": True,
+        "present": True,
+        "primary": primary,
+        "base": base,
+        "region": region,
+        "label": label,
+        "tags": tags,
+        "raw": cleaned[:160],
+    }
 
 
 @dataclasses.dataclass
@@ -543,6 +730,9 @@ def parse_log_line(raw_line: str) -> LogEntry | None:
         bytes_sent=bytes_sent,
         referer=m.group("referer"),
         ua=m.group("ua"),
+        accept_lang=m.group("accept_lang") or "",
+        sec_fetch_site=m.group("sec_fetch_site") or "",
+        sec_fetch_mode=m.group("sec_fetch_mode") or "",
     )
 
 
@@ -899,6 +1089,8 @@ def create_empty_stats() -> dict[str, Any]:
         "devices_pv": Counter(),
         "devices_ips": defaultdict(set),
         "os_ips": defaultdict(set),
+        "lang_ips": defaultdict(set),
+        "ip_lang": {},
         "channels_hits": Counter(),
         "sources_hits": Counter(),
         "external_domains": Counter(),
@@ -1093,6 +1285,16 @@ def analyze_logs(
         bucket_stats["devices_ips"][device].add(entry.ip)
         bucket_stats["os_ips"][os_name].add(entry.ip)
         bucket_stats["ip_device_os"].setdefault(entry.ip, (device, os_name))
+
+        if entry.accept_lang:
+            lang_info = parse_accept_language(entry.accept_lang)
+            if lang_info["captured"]:
+                lang_key = lang_info["label"] if lang_info["present"] else "缺失语言头 (-)"
+                bucket_stats["lang_ips"][lang_key].add(entry.ip)
+                if entry.ip not in bucket_stats["ip_lang"] or (
+                    bucket_stats["ip_lang"][entry.ip] == "-" and lang_info["present"]
+                ):
+                    bucket_stats["ip_lang"][entry.ip] = lang_info["primary"]
 
         ref_info = classify_referer(entry.referer, site_hosts=site_hosts)
         if ref_info is not None:
@@ -1410,6 +1612,22 @@ def render_email_html(
         for os_name, ips in sorted(cur["os_ips"].items(), key=lambda kv: -len(kv[1]))
     ] or ["<tr><td colspan='3' class='muted'>本周期暂无记录</td></tr>"]
 
+    # Optional Browser Language table (only shown when extended Nginx logs are present)
+    lang_section_html = ""
+    lang_ips_map = cur.get("lang_ips") or {}
+    if lang_ips_map:
+        lang_total = sum(len(s) for s in lang_ips_map.values()) or 1
+        lang_rows = [
+            f"<tr><td>{html.escape(lbl)}</td><td class='num'>{len(ips)}</td>"
+            f"<td class='num'>{(len(ips) / lang_total) * 100.0:.1f}%</td></tr>"
+            for lbl, ips in sorted(lang_ips_map.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:10]
+        ]
+        lang_section_html = (
+            "<table class='data' style='margin-top:10px;'>"
+            "<thead><tr><th>访客浏览器主语言（Top 10）</th><th class='num'>独立 IP</th><th class='num'>占比</th></tr></thead>"
+            f"<tbody>{''.join(lang_rows)}</tbody></table>"
+        )
+
     # Country rows
     country_rows = [
         f"<tr><td>{html.escape(c)}</td><td class='num'>{uv}</td><td class='num'>{pv}</td></tr>"
@@ -1418,10 +1636,13 @@ def render_email_html(
 
     # Top IP rows
     ip_rows = []
+    ip_lang_map = cur.get("ip_lang") or {}
     for ip, pv in top_ips:
         country, city = geo.lookup(ip)
         loc = f"{country}" if city == "-" else f"{country} / {city}"
         dev, os_name = cur["ip_device_os"].get(ip, ("-", "-"))
+        lang_tag = ip_lang_map.get(ip, "")
+        dev_os_txt = f"{dev} / {os_name}" + (f" ({lang_tag})" if lang_tag else "")
         top_src = cur["ip_sources"][ip].most_common(1)[0][0] if cur["ip_sources"].get(ip) else "Direct"
         top_pgs = ", ".join(p for p, _ in cur["ip_pages"][ip].most_common(2))
         ip_rows.append(
@@ -1429,7 +1650,7 @@ def render_email_html(
             f"<td style='font-family:monospace;white-space:nowrap;'>{html.escape(ip)}</td>"
             f"<td>{html.escape(loc)}</td>"
             f"<td class='num'>{pv}</td>"
-            f"<td>{html.escape(dev)} / {html.escape(os_name)}</td>"
+            f"<td>{html.escape(dev_os_txt)}</td>"
             f"<td>{html.escape(top_src)}</td>"
             f"<td style='word-break:break-all;font-size:12px;'>{html.escape(top_pgs)}</td>"
             f"</tr>"
@@ -1554,12 +1775,13 @@ def render_email_html(
       <tbody>{"".join(source_detail_rows)}</tbody>
     </table>
 
-    <h2>3. 访客设备与操作系统分布（按独立 IP）</h2>
+    <h2>3. 访客设备、操作系统与浏览器语言（按独立 IP）</h2>
     <table class="data">
       <thead><tr><th>操作系统</th><th class="num">独立 IP</th><th class="num">占比</th></tr></thead>
       <tbody>{"".join(os_rows)}</tbody>
     </table>
     <p style="font-size:12px;color:#64748B;margin:4px 0 0;">设备大类：Mobile {mobile_uv} IP · Desktop {desktop_uv} IP · Tablet {tablet_uv} IP · Other {other_dev_uv} IP</p>
+    {lang_section_html}
 
     <h2>4. 访客国家/地区分布（Top 15）</h2>
     <table class="data">
