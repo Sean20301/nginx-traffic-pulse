@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import datetime as dt
+import http.server
+import json
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
+import urllib.request
 from unittest import mock
 
 from src import health_sentinel as sentinel
@@ -569,6 +573,240 @@ class TestLiveMonitor(unittest.TestCase):
         self.assertIn("position:sticky; right:0;", html_doc)
         self.assertIn("@media (max-width: 768px)", html_doc)
         self.assertIn('data-label="IP / 归属地 / 当地时间"', html_doc)
+
+    def test_24h_rolling_window_rotated_logs_and_http_today_alias(self) -> None:
+        now_bjt = dt.datetime(2026, 12, 10, 10, 30, 0, tzinfo=rep.BJT)
+        t_old_26h = (now_bjt - dt.timedelta(hours=26)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        t_rot_18h = (now_bjt - dt.timedelta(hours=18, minutes=15)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        t_act_45m = (now_bjt - dt.timedelta(minutes=45)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir, "cache.db"))
+            rot_path = os.path.join(tmpdir, "example.com.log-20261210")
+            log_path = os.path.join(tmpdir, "example.com.log")
+            with open(rot_path, "w", encoding="utf-8") as fh:
+                fh.write(f'198.51.100.1 - - [{t_old_26h}] "GET /too-old/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+                fh.write(f'198.51.100.2 - - [{t_rot_18h}] "GET /products/model-a/ HTTP/2.0" 200 18000 "https://www.google.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(f'198.51.100.3 - - [{t_act_45m}] "GET /products/model-b/ HTTP/2.0" 200 18000 "https://www.google.com/" "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1) Mobile/15E148 Safari/604.1"\n')
+
+            for w_arg in ("24h", "today"):
+                res = lm.query_live_data(
+                    domain="example.com",
+                    window_key=w_arg,
+                    category_filter="all",
+                    log_dir=tmpdir,
+                    intel_svc=svc,
+                    auto_deep_check=False,
+                    now_bjt=now_bjt,
+                )
+                self.assertEqual(res["window"], "24h")
+                self.assertEqual(res["window_label"], "过去 24 小时")
+                self.assertEqual(res["max_tail_mb"], 32)
+                self.assertFalse(res["truncated"])
+                self.assertEqual(res["counts"]["human_ips"], 2)
+                self.assertEqual(res["counts"]["human_hits"], 2)
+                by_ip = {s["ip"]: s for s in res["sessions"]}
+                self.assertEqual(by_ip["198.51.100.2"]["last_time"], (now_bjt - dt.timedelta(hours=18, minutes=15)).strftime("%m-%d %H:%M:%S"))
+                self.assertEqual(by_ip["198.51.100.3"]["last_time"], (now_bjt - dt.timedelta(minutes=45)).strftime("%H:%M:%S"))
+
+            live_now = dt.datetime.now(rep.BJT)
+            t_live_1h = (live_now - dt.timedelta(hours=1)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(f'198.51.100.4 - - [{t_live_1h}] "GET /products/live-http/ HTTP/2.0" 200 15000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+            sites = [{"domain": "example.com", "label": "主站", "category": "主站"}]
+            handler_cls = lm.create_handler(tmpdir, svc, sites)
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with mock.patch.object(svc, "schedule_background_check"):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/live/api/live?site=example.com&window=today", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body["window"], "24h")
+                self.assertEqual(body["window_label"], "过去 24 小时")
+                self.assertEqual(body["max_tail_mb"], 32)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                svc.close()
+
+    def test_cross_site_ip_correlation_24h_rotated_and_truncated_sites(self) -> None:
+        now_bjt = dt.datetime(2026, 12, 10, 10, 30, 0, tzinfo=rep.BJT)
+        t_rot = (now_bjt - dt.timedelta(hours=16)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        t_act = (now_bjt - dt.timedelta(hours=1)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        sites = [
+            {"domain": "site-a.example", "label": "站A", "category": "主站"},
+            {"domain": "site-b.example", "label": "站B", "category": "商城"},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "site-a.example.log-20261210"), "w", encoding="utf-8") as fh:
+                fh.write(f'198.51.100.77 - - [{t_rot}] "GET /rot/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+            with open(os.path.join(tmpdir, "site-a.example.log"), "w", encoding="utf-8") as fh:
+                fh.write(f'198.51.100.77 - - [{t_act}] "GET /act/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+
+            with open(os.path.join(tmpdir, "site-b.example.log"), "w", encoding="utf-8") as fh:
+                for i in range(10):
+                    fh.write(f'198.51.100.99 - - [{t_act}] "GET /pad/{i}/long-padding-url-for-truncation HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+                fh.write(f'198.51.100.77 - - [{t_act}] "GET /b-hit/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+
+            with mock.patch.object(lm, "CROSS_SITE_TAIL_BYTES", 300):
+                cross = lm.query_ip_cross_site("198.51.100.77", tmpdir, sites, now_bjt=now_bjt)
+            self.assertEqual(cross["window"], "24h")
+            self.assertEqual(cross["window_label"], "过去 24 小时")
+            self.assertEqual(cross["sites_hit"], 2)
+            self.assertEqual(cross["total_hits"], 3)
+            self.assertIn("site-b.example", cross["truncated_sites"])
+            self.assertNotIn("site-a.example", cross["truncated_sites"])
+
+    def test_health_sentinel_5xx_across_rotated_and_active_logs(self) -> None:
+        now_bjt = dt.datetime(2026, 12, 10, 8, 5, 0, tzinfo=rep.BJT)
+        t_pre = (now_bjt - dt.timedelta(minutes=7)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        t_post = (now_bjt - dt.timedelta(minutes=3)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        sites = [{"domain": "site-a.example", "label": "站A", "category": "主站"}]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "site-a.example.log-20261210"), "w", encoding="utf-8") as fh:
+                for i in range(3):
+                    fh.write(f'198.51.100.10 - - [{t_pre}] "GET /p/{i} HTTP/2.0" 502 512 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+            with open(os.path.join(tmpdir, "site-a.example.log"), "w", encoding="utf-8") as fh:
+                for i in range(2):
+                    fh.write(f'198.51.100.10 - - [{t_post}] "GET /q/{i} HTTP/2.0" 502 512 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+
+            findings = sentinel.check_sites_health(
+                log_dir=tmpdir,
+                sites=sites,
+                window_minutes=15,
+                threshold_5xx=5,
+                stale_hours=6.0,
+                now_bjt=now_bjt,
+            )
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["kind"], "5xx_spike")
+            self.assertIn("出现 5 次非扫描 5xx 错误", findings[0]["summary"])
+
+    def test_mixed_offsets_live_monitor_query_monotonic(self) -> None:
+        now_bjt = dt.datetime(2026, 12, 10, 0, 20, 0, tzinfo=rep.BJT)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir, "c.db"))
+            with open(os.path.join(tmpdir, "example.com.log"), "w", encoding="utf-8") as fh:
+                fh.write('198.51.100.10 - - [09/Dec/2026:16:05:00 +0000] "GET /utc-line/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+                fh.write('198.51.100.11 - - [10/Dec/2026:00:15:00 +0800] "GET /bjt-line/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+            res = lm.query_live_data(
+                domain="example.com",
+                window_key="30m",
+                category_filter="all",
+                log_dir=tmpdir,
+                intel_svc=svc,
+                auto_deep_check=False,
+                now_bjt=now_bjt,
+            )
+            self.assertEqual(res["counts"]["human_ips"], 2)
+            self.assertEqual(res["counts"]["human_hits"], 2)
+            by_ip = {s["ip"]: s for s in res["sessions"]}
+            self.assertEqual(by_ip["198.51.100.10"]["last_time"], "00:05:00")
+            self.assertEqual(by_ip["198.51.100.11"]["last_time"], "00:15:00")
+            svc.close()
+
+    def test_no_duplicate_datacenter_badge_css_wrap_and_memory_bounds(self) -> None:
+        self.assertEqual(
+            lm.evaluate_cleanliness({"deep_checked": False, "is_datacenter": True}),
+            ("warn", "离线初判·机房"),
+        )
+        self.assertEqual(
+            lm.evaluate_cleanliness({"deep_checked": True, "risk_score": None, "is_datacenter": True}),
+            ("warn", "机房特征·未评分"),
+        )
+        self.assertEqual(
+            lm.evaluate_cleanliness({"deep_checked": True, "risk_score": 20, "is_datacenter": True}),
+            ("warn", "机房 IP (20分)"),
+        )
+        dec = lm.IpIntelService._decorate({"ip": "198.51.100.70", "is_datacenter": True})
+        self.assertEqual(dec["ip_type"], "数据中心/云")
+        self.assertEqual(dec["ip_type_code"], "datacenter")
+
+        html_doc = lm.render_live_ui_html(msd.DEFAULT_SITES)
+        self.assertIn('data-win="24h">过去 24 小时</button>', html_doc)
+        self.assertNotIn('data-win="today"', html_doc)
+        self.assertIn("min-width:210px; max-width:340px;", html_doc)
+        self.assertIn(".path-url { overflow-wrap:break-word; word-break:break-word; }", html_doc)
+        self.assertNotIn(".path-url { overflow-wrap:anywhere", html_doc)
+        self.assertIn("white-space:normal; word-break:keep-all;", html_doc)
+
+        # Verify truncated_sites notice appears across both branches of showManualResult
+        sm_idx = html_doc.find("function showManualResult")
+        self.assertGreater(sm_idx, -1)
+        sm_block = html_doc[sm_idx : sm_idx + 1800]
+        self.assertIn("cross.truncated_sites", sm_block)
+        self.assertGreaterEqual(sm_block.count("' + tn"), 2)
+
+        # Verify naive now_bjt handling in query_live_data and query_ip_cross_site
+        naive_now = dt.datetime(2026, 12, 10, 12, 0, 0)
+        with tempfile.TemporaryDirectory() as tmpdir_naive:
+            svc_naive = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir_naive, "n.db"))
+            with open(os.path.join(tmpdir_naive, "example.com.log"), "w", encoding="utf-8") as fh:
+                fh.write('198.51.100.51 - - [10/Dec/2026:11:50:00 +0800] "GET /products/naive/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+            naive_res = lm.query_live_data(
+                domain="example.com",
+                window_key="24h",
+                category_filter="all",
+                log_dir=tmpdir_naive,
+                intel_svc=svc_naive,
+                auto_deep_check=False,
+                now_bjt=naive_now,
+            )
+            self.assertEqual(naive_res["counts"]["human_ips"], 1)
+            naive_cross = lm.query_ip_cross_site(
+                "198.51.100.51",
+                tmpdir_naive,
+                [{"domain": "example.com", "label": "主站", "category": "主站"}],
+                now_bjt=naive_now,
+            )
+            self.assertEqual(naive_cross["total_hits"], 1)
+            svc_naive.close()
+
+        now_bjt = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=rep.BJT)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir, "cache.db"))
+            log_path = os.path.join(tmpdir, "example.com.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                for i in range(220):
+                    ts = (now_bjt - dt.timedelta(seconds=220 - i)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+                    fh.write(f'198.51.100.50 - - [{ts}] "GET /products/item-{i}/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+
+            res = lm.query_live_data(
+                domain="example.com",
+                window_key="30m",
+                category_filter="all",
+                log_dir=tmpdir,
+                intel_svc=svc,
+                auto_deep_check=False,
+                now_bjt=now_bjt,
+            )
+            self.assertEqual(len(res["events"]), 150)
+            self.assertEqual(res["sessions"][0]["hits"], 220)
+            self.assertEqual(len(res["sessions"][0]["trail"]), 25)
+            self.assertEqual(res["sessions"][0]["latest_path"], "/products/item-219/")
+
+    def test_js_byte_budget_and_node_check(self) -> None:
+        live_html = lm.render_live_ui_html(msd.DEFAULT_SITES, portal_domain="analytics.example.com")
+        portal_html = msd.render_portal_index([], "2026-12-10 00:00", portal_domain="analytics.example.com")
+        node_bin = shutil.which("node")
+        for html_doc, max_bytes in ((live_html, 19680), (portal_html, 501)):
+            m = re.search(r"<script[^>]*>(.*?)</script>", html_doc, re.S)
+            self.assertIsNotNone(m)
+            js_code = m.group(1)
+            self.assertLessEqual(len(js_code.encode("utf-8")), max_bytes)
+            if node_bin:
+                with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".js", delete=False) as tf:
+                    tf.write(js_code)
+                    js_path = tf.name
+                try:
+                    proc = subprocess.run([node_bin, "--check", js_path], capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                finally:
+                    os.unlink(js_path)
 
 
 if __name__ == "__main__":

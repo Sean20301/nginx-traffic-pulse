@@ -4,7 +4,8 @@
 
 1. **进程与文件系统隔离**：
    - `live_monitor.py` 仅绑定 `127.0.0.1:18790`，不直接暴露到公网。
-   - 运行在独立无登录用户 `ntp-analytics` 下，systemd 开启 `ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`PrivateDevices=yes`、`NoNewPrivileges=yes`、`RestrictSUIDSGID=yes`、`LockPersonality=yes`、`MemoryMax=256M`、`CPUQuota=50%`，仅对 `/var/lib/nginx-traffic-pulse` 具备写权限。
+   - 运行在独立无登录用户 `ntp-analytics` 下，systemd 开启 `ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`PrivateDevices=yes`、`NoNewPrivileges=yes`、`RestrictSUIDSGID=yes`、`LockPersonality=yes`、`MemoryMax=512M`、`CPUQuota=50%`，仅对 `/var/lib/nginx-traffic-pulse` 具备写权限。
+   - **关于 `MemoryMax=512M`（cgroup v2 空间预留）**：Linux cgroup v2 会将 `maxminddb` mmap 映射的离线 DB-IP City + ASN 库文件页缓存（约 ~129 MB）计入服务 `MemoryMax`。若将上限设为 `256M`，在高并发 32 MB 日志尾读时容易触发内存回收或 swap 抖动；`512M` 可为 MMDB 页缓存、32 MB 流式扫描与 SQLite WAL 留足安全余量。
    - 通过 `CapabilityBoundingSet=CAP_DAC_READ_SEARCH` + `ReadOnlyPaths` 实现对 `0700` Nginx 访问日志的严格只读，无需 root 权限。
 2. **SSRF 与明文外联防护**：
    - `validate_public_https_url()` 与 `SafeHTTPSRedirectHandler` 强制所有外联 IP 情报请求仅允许 `https://` 与标准端口 `443/8443`，并对初始目标及每一跳 30x 重定向（最多 3 跳）执行 DNS 解析校验，彻底拦截私有地址、回环地址、链路本地地址（含云元数据 `169.254.169.254`）与保留段。

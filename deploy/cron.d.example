@@ -1,10 +1,15 @@
 # Copy to /etc/cron.d/nginx-traffic-pulse (chmod 644, owned by root)
-# Assumes server timezone is UTC (Beijing Time = UTC+8)
+#
+# Dual-mode schedule guide (use ONE block matching your host OS timezone):
+#   - Mode A (default below): host timezone is UTC (00:05 UTC == 08:05 UTC+8)
+#   - Mode B (commented below): host timezone is Asia/Shanghai (UTC+8 local time)
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 NTP_CONFIG=/etc/nginx-traffic-pulse/config.json
 
+# --- Mode A: Host OS timezone = UTC ---
 # Primary site daily email report at 08:05 UTC+8 (00:05 UTC)
+# (Or swap `--period daily` with `--period 24h` for a rolling 24-hour briefing)
 5 0 * * * root /usr/bin/python3 /opt/nginx-traffic-pulse/src/traffic_report.py --period daily >> /var/log/nginx-traffic-pulse/cron.log 2>&1
 
 # Primary site weekly email report every Monday at 08:15 UTC+8 (00:15 UTC)
@@ -13,11 +18,18 @@ NTP_CONFIG=/etc/nginx-traffic-pulse/config.json
 # Primary site monthly email report on the 1st at 08:30 UTC+8 (00:30 UTC)
 30 0 1 * * root /usr/bin/python3 /opt/nginx-traffic-pulse/src/traffic_report.py --period monthly >> /var/log/nginx-traffic-pulse/cron.log 2>&1
 
+# Monthly offline DB-IP City & ASN Lite MMDB refresh (3rd of each month, 12:10 UTC+8 / 04:10 UTC)
+10 4 3 * * root /opt/nginx-traffic-pulse/update_mmdb.sh >> /var/log/nginx-traffic-pulse/mmdb-update.log 2>&1
+
+# --- Mode B: Host OS timezone = Asia/Shanghai (uncomment these & comment Mode A above) ---
+# 5 8 * * * root /usr/bin/python3 /opt/nginx-traffic-pulse/src/traffic_report.py --period daily >> /var/log/nginx-traffic-pulse/cron.log 2>&1
+# 15 8 * * 1 root /usr/bin/python3 /opt/nginx-traffic-pulse/src/traffic_report.py --period weekly >> /var/log/nginx-traffic-pulse/cron.log 2>&1
+# 30 8 1 * * root /usr/bin/python3 /opt/nginx-traffic-pulse/src/traffic_report.py --period monthly >> /var/log/nginx-traffic-pulse/cron.log 2>&1
+# 10 12 3 * * root /opt/nginx-traffic-pulse/update_mmdb.sh >> /var/log/nginx-traffic-pulse/mmdb-update.log 2>&1
+
+# --- Timezone-invariant intervals ---
 # Multi-site Chinese GoAccess portal refresh every 30 minutes
 */30 * * * * root /usr/bin/python3 /opt/nginx-traffic-pulse/src/multi_site_dashboard.py >> /var/log/nginx-traffic-pulse/portal-cron.log 2>&1
 
 # Multi-site lightweight anomaly sentinel every 15 minutes (2h cooldown)
 */15 * * * * root /usr/bin/python3 /opt/nginx-traffic-pulse/src/health_sentinel.py >> /var/log/nginx-traffic-pulse/sentinel.log 2>&1
-
-# Monthly offline DB-IP City & ASN Lite MMDB refresh (3rd of each month)
-10 4 3 * * root /opt/nginx-traffic-pulse/update_mmdb.sh >> /var/log/nginx-traffic-pulse/mmdb-update.log 2>&1

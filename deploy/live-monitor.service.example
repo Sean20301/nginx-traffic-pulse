@@ -13,7 +13,9 @@ Environment=NTP_CONFIG=/etc/nginx-traffic-pulse/config.json
 ExecStart=/usr/bin/python3 /opt/nginx-traffic-pulse/src/live_monitor.py
 Restart=on-failure
 RestartSec=3
-MemoryMax=256M
+# 512M provides headroom because Linux cgroup v2 counts ~129 MB of mmap-backed
+# DB-IP City + ASN MMDB page cache toward MemoryMax alongside 32 MB tail scans.
+MemoryMax=512M
 CPUQuota=50%
 # Strict least-privilege systemd sandboxing
 NoNewPrivileges=yes

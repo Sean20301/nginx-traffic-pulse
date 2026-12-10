@@ -3,13 +3,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import gzip
+import io
 import json
 import os
+import pathlib
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
+import src
 from src import config_loader
 from src import live_monitor as lm
 from src import multi_site_dashboard as msd
@@ -407,6 +415,365 @@ class TestTrafficReport(unittest.TestCase):
             cur2, prev2 = rep.analyze_logs([legacy_log], window, set(rep.DEFAULT_INTERNAL_IPS))
             _sub2, body2 = rep.render_email_html(window, cur2, prev2, geo, None, False)
             self.assertNotIn("访客浏览器主语言（Top 10）", body2)
+
+    def test_discover_log_files_mixed_naming_and_sort_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            primary = os.path.join(tmpdir, "example.com.log")
+            names = [
+                "example.com.log",
+                "example.com.log-20261209",
+                "example.com.log-20261208.gz",
+                "example.com.log.1",
+                "example.com.log.2.gz",
+            ]
+            for name in names:
+                p = os.path.join(tmpdir, name)
+                if name.endswith(".gz"):
+                    with gzip.open(p, "wt", encoding="utf-8") as fh:
+                        fh.write("")
+                else:
+                    with open(p, "w", encoding="utf-8") as fh:
+                        fh.write("")
+
+            discovered = rep.discover_log_files(primary)
+            self.assertEqual(len(discovered), 5)
+            self.assertEqual(discovered[-1], primary)
+            for p in discovered[:-1]:
+                k = rep._archive_sort_key(p, os.path.basename(primary))
+                self.assertEqual(len(k), 3)
+                self.assertTrue(all(isinstance(x, int) for x in k))
+
+    def test_tail_log_files_since_rotated_gz_prefix_truncated_and_corrupt_gz(self) -> None:
+        since_bjt = dt.datetime(2026, 12, 9, 12, 0, 0, tzinfo=rep.BJT)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gz_path = os.path.join(tmpdir, "example.com.log-20261208.gz")
+            rot_path = os.path.join(tmpdir, "example.com.log-20261209")
+            log_path = os.path.join(tmpdir, "example.com.log")
+
+            with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+                fh.write('198.51.100.1 - - [09/Dec/2026:11:00:00 +0800] "GET /old HTTP/2.0" 200 100 "-" "Mozilla/5.0"\n')
+                fh.write('198.51.100.10 - - [09/Dec/2026:13:00:00 +0800] "GET /gz-hit HTTP/2.0" 200 100 "-" "Mozilla/5.0"\n')
+            with open(rot_path, "w", encoding="utf-8") as fh:
+                fh.write('198.51.100.20 - - [09/Dec/2026:20:00:00 +0800] "GET /rot-other HTTP/2.0" 200 100 "-" "Mozilla/5.0"\n')
+                fh.write('198.51.100.10 - - [09/Dec/2026:21:00:00 +0800] "GET /rot-hit HTTP/2.0" 200 100 "-" "Mozilla/5.0"\n')
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write('198.51.100.10 - - [10/Dec/2026:09:00:00 +0800] "GET /active-hit HTTP/2.0" 200 100 "-" "Mozilla/5.0"\n')
+
+            lines, truncated, _br = rep.tail_log_files_since(log_path, since_bjt, max_bytes=1024 * 1024, chunk_size=256)
+            self.assertFalse(truncated)
+            self.assertEqual(len(lines), 4)
+            self.assertIn("/gz-hit", lines[0])
+            self.assertIn("/rot-other", lines[1])
+            self.assertIn("/rot-hit", lines[2])
+            self.assertIn("/active-hit", lines[3])
+
+            pref_lines, pref_trunc, _ = rep.tail_log_files_since(
+                log_path,
+                since_bjt,
+                max_bytes=1024 * 1024,
+                chunk_size=128,
+                line_prefix=b"198.51.100.10 ",
+            )
+            self.assertFalse(pref_trunc)
+            self.assertEqual([ln.split()[6] for ln in pref_lines], ["/gz-hit", "/rot-hit", "/active-hit"])
+
+            _l1, trunc_pos, _ = rep.tail_log_files_since(log_path, since_bjt, max_bytes=40, chunk_size=20)
+            self.assertTrue(trunc_pos)
+
+            active_size = os.path.getsize(log_path)
+            _l2, trunc_arch, _ = rep.tail_log_files_since(log_path, since_bjt, max_bytes=active_size, chunk_size=active_size)
+            self.assertTrue(trunc_arch)
+
+            budget_to_gz = os.path.getsize(log_path) + os.path.getsize(rot_path) + 20
+            _l3, trunc_gz, _ = rep.tail_log_files_since(log_path, since_bjt, max_bytes=budget_to_gz, chunk_size=512)
+            self.assertTrue(trunc_gz)
+
+            with open(gz_path, "wb") as fh:
+                fh.write(b"not-a-valid-gzip-stream")
+            res_lines, _trunc_bad, _ = rep.tail_log_files_since(log_path, since_bjt, max_bytes=1024 * 1024)
+            self.assertTrue(any("/active-hit" in ln for ln in res_lines))
+            self.assertTrue(any("/rot-hit" in ln for ln in res_lines))
+
+    def test_corrupt_gzip_header_zlib_error_recovery(self) -> None:
+        since_bjt = dt.datetime(2026, 12, 9, 12, 0, 0, tzinfo=rep.BJT)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gz_path = os.path.join(tmpdir, "example.com.log-20261208.gz")
+            log_path = os.path.join(tmpdir, "example.com.log")
+            with open(gz_path, "wb") as fh:
+                fh.write(b"\x1f\x8b\x08\x00corrupt-gzip-payload-truncated")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write('198.51.100.10 - - [10/Dec/2026:09:00:00 +0800] "GET /valid-after-zlib/ HTTP/2.0" 200 100 "-" "Mozilla/5.0"\n')
+
+            tailed, truncated, _ = rep.tail_log_files_since(log_path, since_bjt, max_bytes=1024 * 1024)
+            self.assertFalse(truncated)
+            self.assertTrue(any("/valid-after-zlib/" in ln for ln in tailed))
+
+            iterated = list(rep.iter_log_lines([gz_path, log_path]))
+            self.assertTrue(any("/valid-after-zlib/" in ln for ln in iterated))
+
+    def test_24h_period_window_series_email_and_cli_as_of(self) -> None:
+        now_bjt = dt.datetime(2026, 12, 10, 17, 30, 0, tzinfo=rep.BJT)
+        w24 = rep.compute_period_window("24h", now_bjt=now_bjt)
+        w24_naive = rep.compute_period_window("24h", now_bjt=dt.datetime(2026, 12, 10, 17, 30, 0))
+        self.assertEqual(w24_naive.start_bjt, w24.start_bjt)
+        self.assertEqual(w24_naive.end_bjt, w24.end_bjt)
+        self.assertEqual(w24.period, "24h")
+        self.assertEqual(w24.label_zh, "24小时快报")
+        self.assertEqual(w24.start_bjt, dt.datetime(2026, 12, 9, 17, 30, 0, tzinfo=rep.BJT))
+        self.assertEqual(w24.end_bjt, now_bjt)
+        self.assertEqual(w24.prev_start_bjt, dt.datetime(2026, 12, 8, 17, 30, 0, tzinfo=rep.BJT))
+        self.assertEqual(w24.prev_end_bjt, w24.start_bjt)
+        self.assertEqual(w24.slug, "2026-12-10_1730")
+
+        lines = [
+            '198.51.100.1 - - [09/Dec/2026:16:00:00 +0800] "GET /prev/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"',
+            '198.51.100.2 - - [09/Dec/2026:18:10:00 +0800] "GET /products/model-1/ HTTP/2.0" 200 18000 "https://www.google.com/" "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1) Mobile/15E148 Safari/604.1"',
+            '198.51.100.3 - - [10/Dec/2026:09:20:00 +0800] "GET /products/model-2/ HTTP/2.0" 200 18000 "https://chatgpt.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"',
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "example.com.log")
+            report_dir = os.path.join(tmpdir, "reports")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+
+            cur, prev = rep.analyze_logs([log_path], w24, set(rep.DEFAULT_INTERNAL_IPS))
+            self.assertEqual(prev["human_pv"], 1)
+            self.assertEqual(cur["human_pv"], 2)
+            self.assertEqual(cur["time_buckets_pv"]["12-09 18:00"], 1)
+            self.assertEqual(cur["time_buckets_pv"]["12-10 09:00"], 1)
+
+            rows = rep.build_time_series_rows(w24, cur)
+            row_map = {lbl: (uv, pv) for lbl, uv, pv in rows}
+            self.assertIn("12-09 18:00", row_map)
+            self.assertIn("12-10 09:00", row_map)
+            self.assertEqual(row_map["12-09 18:00"], (1, 1))
+            self.assertEqual(row_map["12-10 09:00"], (1, 1))
+
+            geo = rep.GeoLookup(None)
+            _sub, body = rep.render_email_html(w24, cur, prev, geo, None, False)
+            self.assertIn("过去 24 小时逐时分布（北京时间 UTC+8，仅列活跃时段）", body)
+
+            w_daily = rep.compute_period_window("daily", ref_date_bjt=dt.date(2026, 12, 10))
+            _sub_d, body_d = rep.render_email_html(w_daily, cur, prev, geo, None, False)
+            self.assertIn("昨日全天 24 小时访问分布（2026-12-09 UTC+8，仅列活跃时段）", body_d)
+
+            buf = io.StringIO()
+            with mock.patch.object(rep, "generate_goaccess_html", return_value=False), contextlib.redirect_stdout(buf):
+                rc = rep.main(
+                    [
+                        "--period",
+                        "24h",
+                        "--as-of",
+                        "2026-12-10T17:30:00+08:00",
+                        "--log",
+                        log_path,
+                        "--geoip-db",
+                        "",
+                        "--report-dir",
+                        report_dir,
+                        "--no-wp",
+                        "--no-email",
+                        "--json-summary",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads(buf.getvalue())
+            self.assertEqual(summary["period"], "24h")
+            self.assertEqual(summary["slug"], "2026-12-10_1730")
+            self.assertEqual(summary["human_uv"], 2)
+            self.assertEqual(summary["human_pv"], 2)
+            self.assertTrue(os.path.isfile(summary["email_html"]))
+
+    def test_mixed_offsets_and_normalize_log_line_to_bjt(self) -> None:
+        utc_line = (
+            '198.51.100.10 - - [09/Dec/2026:16:05:00 +0000] '
+            '"GET /search?ts=[01/Jan/2020:00:00:00 +0000] HTTP/2.0" 200 12000 '
+            '"https://www.google.com/" "Mozilla/5.0 [01/Jan/2020:00:00:00 +0000] Chrome/131.0"'
+        )
+        norm = rep.normalize_log_line_to_bjt(utc_line)
+        self.assertIn("[10/Dec/2026:00:05:00 +0800]", norm)
+        self.assertEqual(norm.count("[01/Jan/2020:00:00:00 +0000]"), 2)
+
+        bjt_line = '198.51.100.11 - - [10/Dec/2026:01:05:00 +0800] "GET /products/demo/ HTTP/2.0" 200 15000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"'
+        self.assertEqual(rep.normalize_log_line_to_bjt(bjt_line), bjt_line)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "example.com.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(utc_line + "\n" + bjt_line + "\n")
+
+            since_bjt = dt.datetime(2026, 12, 10, 0, 0, 0, tzinfo=rep.BJT)
+            tailed, truncated, _ = rep.tail_log_files_since(log_path, since_bjt)
+            self.assertFalse(truncated)
+            self.assertEqual(len(tailed), 2)
+
+            win = rep.compute_period_window("24h", now_bjt=dt.datetime(2026, 12, 10, 2, 0, 0, tzinfo=rep.BJT))
+            cur, _prev = rep.analyze_logs([log_path], win, set(rep.DEFAULT_INTERNAL_IPS))
+            self.assertEqual(cur["human_pv"], 2)
+            self.assertEqual(cur["human_ips"], {"198.51.100.10", "198.51.100.11"})
+
+            msd_res = msd.analyze_site_single_pass(
+                domain="example.com",
+                log_path=log_path,
+                now_bjt=dt.datetime(2026, 12, 10, 2, 0, 0, tzinfo=rep.BJT),
+                internal_ips=set(rep.DEFAULT_INTERNAL_IPS),
+                geo=rep.GeoLookup(None),
+            )
+            self.assertEqual(msd_res["buckets"]["24h"]["pv"], 2)
+
+    def test_multi_site_dashboard_24h_large_log_warning_and_main_outputs(self) -> None:
+        now_bjt = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=rep.BJT)
+        t_16h = (now_bjt - dt.timedelta(hours=16)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        t_1h = (now_bjt - dt.timedelta(hours=1)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        t_26h = (now_bjt - dt.timedelta(hours=26)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_dir = os.path.join(tmpdir, "logs")
+            out_dir = os.path.join(tmpdir, "out")
+            os.makedirs(log_dir, exist_ok=True)
+            rot_path = os.path.join(log_dir, "example.com.log-20261210")
+            log_path = os.path.join(log_dir, "example.com.log")
+            with open(rot_path, "w", encoding="utf-8") as fh:
+                fh.write(f'198.51.100.1 - - [{t_26h}] "GET /old-26h/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+                fh.write(f'198.51.100.2 - - [{t_16h}] "GET /rot-16h/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(f'198.51.100.3 - - [{t_1h}] "GET /active-1h/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+
+            geo = rep.GeoLookup(None)
+            res = msd.analyze_site_single_pass("example.com", log_path, now_bjt, set(rep.DEFAULT_INTERNAL_IPS), geo)
+            self.assertEqual(res["buckets"]["24h"]["pv"], 2)
+            self.assertIs(res["buckets"]["today"], res["buckets"]["24h"])
+            self.assertFalse(res["large_log_warning"])
+
+            orig_getsize = os.path.getsize
+            with mock.patch("os.path.getsize", side_effect=lambda p: 25 * 1024 * 1024 if p == log_path else orig_getsize(p)):
+                res_big = msd.analyze_site_single_pass("example.com", log_path, now_bjt, set(rep.DEFAULT_INTERNAL_IPS), geo)
+            self.assertTrue(res_big["large_log_warning"])
+
+            lock_file = os.path.join(tmpdir, "msd.lock")
+            buf = io.StringIO()
+            with mock.patch.object(rep, "generate_goaccess_html", return_value=False), mock.patch.object(
+                rep, "get_mmdb_version_label", return_value="2026-12"
+            ), contextlib.redirect_stdout(buf):
+                rc = msd.main(
+                    [
+                        "--output-dir",
+                        out_dir,
+                        "--log-dir",
+                        log_dir,
+                        "--geoip-db",
+                        "",
+                        "--asn-db",
+                        "",
+                        "--lock-file",
+                        lock_file,
+                        "--sites",
+                        "example.com",
+                        "--json-summary",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            site_sum = payload["sites"][0]
+            self.assertIn("h24_uv", site_sum)
+            self.assertIn("h24_pv", site_sum)
+            self.assertEqual(site_sum["h24_uv"], site_sum["today_uv"])
+            self.assertEqual(site_sum["h24_pv"], site_sum["today_pv"])
+
+            site_dir = os.path.join(out_dir, "sites", "example.com")
+            self.assertTrue(os.path.isfile(os.path.join(site_dir, "24h.html")))
+            self.assertTrue(os.path.isfile(os.path.join(site_dir, "7d.html")))
+            self.assertTrue(os.path.isfile(os.path.join(site_dir, "30d.html")))
+            today_redir = os.path.join(site_dir, "today.html")
+            self.assertTrue(os.path.isfile(today_redir))
+            with open(today_redir, "r", encoding="utf-8") as fh:
+                self.assertIn("url=./24h.html", fh.read())
+
+            with open(os.path.join(out_dir, "index.html"), "r", encoding="utf-8") as fh:
+                idx_html = fh.read()
+            self.assertIn("过去 24 小时合计", idx_html)
+            m = re.search(r"<script[^>]*>(.*?)</script>", idx_html, re.S)
+            self.assertIsNotNone(m)
+            js_code = m.group(1)
+            self.assertLessEqual(len(js_code.encode("utf-8")), 501)
+            node_bin = shutil.which("node")
+            if node_bin:
+                with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".js", delete=False) as tf:
+                    tf.write(js_code)
+                    js_path = tf.name
+                try:
+                    proc = subprocess.run([node_bin, "--check", js_path], capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                finally:
+                    os.unlink(js_path)
+
+    def test_version_sync_and_oss_sanitization(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[1]
+        version_txt = (repo_root / "VERSION").read_text(encoding="utf-8").strip()
+        changelog_txt = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
+        readme_txt = (repo_root / "README.md").read_text(encoding="utf-8")
+
+        self.assertEqual(version_txt, "1.2.0")
+        self.assertEqual(src.__version__, "1.2.0")
+        self.assertIn("## [1.2.0]", changelog_txt)
+        self.assertIn("1.2.0", readme_txt)
+
+        forbidden_domains = [
+            "automall" + "china",
+            "parking" + "lpr",
+            "hk" + "gram",
+            "kox" + "ir",
+            "bwc" + "xbk",
+            "saijan" + "auto",
+            "apk" + "rss",
+            "vn" + "ker",
+            "barriergate" + "oem",
+        ]
+        forbidden_ips = [
+            ".".join(["5", "9", "78", "190"]),
+            ".".join(["10", "10", "10", ""]),
+        ]
+        forbidden_terms_exact = [
+            "30" + "%",
+            "un38." + "3",
+            "son" + "cap",
+            "amc_" + "traffic_report",
+        ]
+        trade_word = re.compile(r"\b" + "v" + "in" + r"\b", re.I)
+
+        scan_roots = [
+            repo_root / "VERSION",
+            repo_root / "CHANGELOG.md",
+            repo_root / "README.md",
+            repo_root / "config.example.json",
+            repo_root / "smtp.example.env",
+            repo_root / "src",
+            repo_root / "deploy",
+            repo_root / "docs",
+            repo_root / "scripts",
+        ]
+        files_to_check: list[pathlib.Path] = []
+        for target in scan_roots:
+            if target.is_file():
+                files_to_check.append(target)
+            elif target.is_dir():
+                files_to_check.extend(
+                    p for p in target.rglob("*") if p.is_file() and "__pycache__" not in p.parts
+                )
+
+        for fp in files_to_check:
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+            low = txt.lower()
+            for term in forbidden_domains + forbidden_ips + forbidden_terms_exact:
+                self.assertNotIn(term, low, msg=f"Forbidden term found in {fp}")
+            self.assertIsNone(trade_word.search(txt), msg=f"Forbidden word found in {fp}")
+            for email in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt):
+                domain_part = email.rsplit("@", 1)[1].lower()
+                self.assertIn(
+                    domain_part,
+                    {"example.com", "example.org", "example.net"},
+                    msg=f"Non-example email {email} found in {fp}",
+                )
 
 
 if __name__ == "__main__":

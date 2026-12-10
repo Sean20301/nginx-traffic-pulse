@@ -8,7 +8,8 @@ site files, databases, caches, or Nginx configs.
 Builds a password-protected static portal at <portal_output_dir>:
   - /index.html                   : Chinese multi-site overview, health & AI/GEO dashboard
   - /robots.txt                   : Disallow all crawlers
-  - /sites/<domain>/today.html    : Chinese GoAccess report (Today UTC+8)
+  - /sites/<domain>/24h.html      : Chinese GoAccess report (Last 24 hours UTC+8)
+  - /sites/<domain>/today.html    : Static meta-refresh redirect -> ./24h.html
   - /sites/<domain>/7d.html       : Chinese GoAccess report (Last 7 days UTC+8)
   - /sites/<domain>/30d.html      : Chinese GoAccess report (Last 30 days UTC+8)
 """
@@ -50,7 +51,7 @@ DEFAULT_SITES: list[dict[str, str]] = [
 ]
 
 RANGE_DEFS = [
-    ("today", "今日"),
+    ("24h", "近 24 小时"),
     ("7d", "近 7 天"),
     ("30d", "近 30 天"),
 ]
@@ -137,14 +138,14 @@ def analyze_site_single_pass(
     internal_ips: set[str],
     geo: rep.GeoLookup,
 ) -> dict[str, Any]:
-    """Single-pass read-only scan extracting Today / 7d / 30d + 24h health buckets for a site."""
+    """Single-pass read-only scan extracting 24h / 7d / 30d + health buckets for a site."""
     today_start = dt.datetime(now_bjt.year, now_bjt.month, now_bjt.day, 0, 0, 0, tzinfo=rep.BJT)
     d7_start = today_start - dt.timedelta(days=6)
     d30_start = today_start - dt.timedelta(days=29)
     h24_start = now_bjt - dt.timedelta(hours=24)
 
     buckets = {
-        "today": create_range_bucket(),
+        "24h": create_range_bucket(),
         "7d": create_range_bucket(),
         "30d": create_range_bucket(),
     }
@@ -153,6 +154,20 @@ def analyze_site_single_pass(
 
     log_files = rep.discover_log_files(log_path)
     total_size = sum(os.path.getsize(f) for f in log_files if os.path.isfile(f))
+    h24_cutoff_epoch = h24_start.timestamp()
+    h24_approx_bytes = 0
+    for f in log_files:
+        if not os.path.isfile(f):
+            continue
+        if f == log_path:
+            h24_approx_bytes += os.path.getsize(f)
+        elif not f.endswith(".gz"):
+            try:
+                if os.path.getmtime(f) >= h24_cutoff_epoch:
+                    h24_approx_bytes += os.path.getsize(f)
+            except OSError:
+                pass
+    large_log_warning = (total_size >= 100 * 1024 * 1024) or (h24_approx_bytes >= 24 * 1024 * 1024)
     log_mtime = os.path.getmtime(log_path) if os.path.isfile(log_path) else None
     site_hosts = build_site_hosts(domain)
 
@@ -169,8 +184,8 @@ def analyze_site_single_pass(
         target_keys = ["30d"]
         if entry.ts_bjt >= d7_start:
             target_keys.append("7d")
-        if entry.ts_bjt >= today_start:
-            target_keys.append("today")
+        if in_24h:
+            target_keys.append("24h")
 
         ua_lower = entry.ua.lower()
 
@@ -232,6 +247,7 @@ def analyze_site_single_pass(
 
     for b in buckets.values():
         _finalize_bucket_crawlers(b)
+    buckets["today"] = buckets["24h"]
 
     health_level, health_label = evaluate_site_health(
         log_mtime, now_bjt.timestamp(), h24_real_5xx, h24_scanners
@@ -254,6 +270,7 @@ def analyze_site_single_pass(
         "domain": domain,
         "log_size_bytes": total_size,
         "log_size_human": format_size(total_size),
+        "large_log_warning": large_log_warning,
         "buckets": buckets,
         "top_countries": top_countries,
         "top_sources": top_sources,
@@ -394,8 +411,8 @@ def render_portal_index(
     portal_title: str = "多站点中文流量统计中心",
 ) -> str:
     """Render the responsive Chinese multi-site overview page (/index.html)."""
-    total_today_uv = sum(s["today_uv"] for s in site_summaries)
-    total_today_pv = sum(s["today_pv"] for s in site_summaries)
+    total_h24_uv = sum(s.get("h24_uv", s.get("today_uv", 0)) for s in site_summaries)
+    total_h24_pv = sum(s.get("h24_pv", s.get("today_pv", 0)) for s in site_summaries)
     total_7d_uv = sum(s["d7_uv"] for s in site_summaries)
     total_7d_pv = sum(s["d7_pv"] for s in site_summaries)
     total_30d_uv = sum(s["d30_uv"] for s in site_summaries)
@@ -420,6 +437,13 @@ def render_portal_index(
         h_level = s.get("health_level", "ok")
         h_label = s.get("health_label", "🟢 运行正常")
         h_cls = "h-ok" if h_level == "ok" else ("h-warn" if h_level == "warn" else "h-stale")
+        h24_uv = s.get("h24_uv", s.get("today_uv", 0))
+        h24_pv = s.get("h24_pv", s.get("today_pv", 0))
+        large_note = (
+            f'<div class="site-sub" style="color:#92400E;">大日志站点（总 {html.escape(s["log_size"])}）· /live/ 尾读上限 32 MB</div>'
+            if s.get("large_log_warning")
+            else ""
+        )
         cards_html.append(
             f"""
       <article class="site-card" data-domain="{html.escape(domain.lower())} {html.escape(s['label'].lower())}">
@@ -427,6 +451,7 @@ def render_portal_index(
           <div>
             <div class="site-domain">{html.escape(domain)}</div>
             <div class="site-sub">{html.escape(s['label'])} · 日志 {html.escape(s['log_size'])}</div>
+            {large_note}
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
             <span class="badge {h_cls}">{html.escape(h_label)}</span>
@@ -435,8 +460,8 @@ def render_portal_index(
         </div>
         <div class="metrics-row">
           <div class="m-box">
-            <div class="m-lbl">今日访客 / PV</div>
-            <div class="m-val">{s['today_uv']} <span class="m-sep">/</span> {s['today_pv']}</div>
+            <div class="m-lbl">过去 24 小时访客 / PV</div>
+            <div class="m-val">{h24_uv} <span class="m-sep">/</span> {h24_pv}</div>
           </div>
           <div class="m-box">
             <div class="m-lbl">近 7 天访客 / PV</div>
@@ -456,7 +481,7 @@ def render_portal_index(
         <div class="actions">
           <a class="btn primary" href="sites/{html.escape(domain)}/7d.html">近 7 天中文报表</a>
           <a class="btn" style="border-color:#0F766E;color:#0F766E;" href="live/?site={html.escape(domain)}">⚡ 实时与IP体检</a>
-          <a class="btn" href="sites/{html.escape(domain)}/today.html">今日报表</a>
+          <a class="btn" href="sites/{html.escape(domain)}/24h.html">24 小时报表</a>
           <a class="btn" href="sites/{html.escape(domain)}/30d.html">近 30 天报表</a>
         </div>
       </article>"""
@@ -579,9 +604,9 @@ def render_portal_index(
         <div class="sum-sub">AI 爬虫 {total_7d_ai_crawlers} 次 · AI 引荐 {total_7d_ai_referrals} PV</div>
       </div>
       <div class="sum-card">
-        <div class="sum-lbl">今日合计（真实 IP / PV）</div>
-        <div class="sum-val">{total_today_uv} / {total_today_pv}</div>
-        <div class="sum-sub">北京时间自然日（已去爬虫）</div>
+        <div class="sum-lbl">过去 24 小时合计（真实 IP / PV）</div>
+        <div class="sum-val">{total_h24_uv} / {total_h24_pv}</div>
+        <div class="sum-sub">过去 24 小时滚动窗口（已去爬虫）</div>
       </div>
       <div class="sum-card">
         <div class="sum-lbl">近 7 天合计（真实 IP / PV）</div>
@@ -710,9 +735,23 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         write_empty_range_html(out_html, domain, label, rk, rlabel, sites_cfg, updated_str)
 
+                today_redirect_path = os.path.join(site_dir, "today.html")
+                redirect_html = (
+                    '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+                    '<meta http-equiv="refresh" content="0;url=./24h.html">'
+                    '<title>Redirecting to 24h report...</title></head>'
+                    '<body><p>正在跳转至 <a href="./24h.html">过去 24 小时报表</a>...</p></body></html>\n'
+                )
+                tmp_redir = f"{today_redirect_path}.tmp.{os.getpid()}"
+                with open(tmp_redir, "w", encoding="utf-8") as fh:
+                    fh.write(redirect_html)
+                os.replace(tmp_redir, today_redirect_path)
+
                 d7 = buckets["7d"]
                 d7_uv = len(d7["ips"])
                 mobile_pct = (len(d7["mobile_ips"]) / d7_uv * 100.0) if d7_uv > 0 else 0.0
+                h24_uv = len(buckets["24h"]["ips"])
+                h24_pv = buckets["24h"]["pv"]
 
                 summaries.append(
                     {
@@ -720,8 +759,11 @@ def main(argv: list[str] | None = None) -> int:
                         "label": label,
                         "category": site["category"],
                         "log_size": res["log_size_human"],
-                        "today_uv": len(buckets["today"]["ips"]),
-                        "today_pv": buckets["today"]["pv"],
+                        "large_log_warning": res["large_log_warning"],
+                        "h24_uv": h24_uv,
+                        "h24_pv": h24_pv,
+                        "today_uv": h24_uv,
+                        "today_pv": h24_pv,
                         "d7_uv": d7_uv,
                         "d7_pv": d7["pv"],
                         "d30_uv": len(buckets["30d"]["ips"]),
@@ -771,6 +813,9 @@ def main(argv: list[str] | None = None) -> int:
                     "domain": s["domain"],
                     "health": s["health_level"],
                     "h24_real_5xx": s["h24_real_5xx"],
+                    "large_log_warning": s.get("large_log_warning", False),
+                    "h24_uv": s["h24_uv"],
+                    "h24_pv": s["h24_pv"],
                     "today_uv": s["today_uv"],
                     "today_pv": s["today_pv"],
                     "d7_uv": s["d7_uv"],

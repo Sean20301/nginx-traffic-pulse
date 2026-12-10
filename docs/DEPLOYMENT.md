@@ -81,7 +81,40 @@ sudo cp deploy/cron.d.example /etc/cron.d/nginx-traffic-pulse
 sudo chmod 644 /etc/cron.d/nginx-traffic-pulse
 ```
 
-## 8. 卸载与回滚
+## 8. 切换服务器时区为 `Asia/Shanghai` 的迁移与混合偏移兼容指南
+
+如果您的服务器原本运行在 `UTC`（`Etc/UTC`）时区，希望将宿主机系统时间切换为北京时间 `Asia/Shanghai`，请按以下清单顺序执行，避免日志偏移错乱或同机其他业务数据库时间跳变：
+
+1. **MySQL / MariaDB 共存隔离保护（关键）**：
+   - 若同机运行 WordPress / CMS 等使用 MySQL `NOW()` / `CURRENT_TIMESTAMP` 的应用，且原 MySQL 未显式设置 `default-time-zone`（即沿用 `SYSTEM` UTC），在切换系统时区前请先在 `/etc/my.cnf` 的 `[mysqld]` 下显式锁定：
+     ```ini
+     default-time-zone = '+00:00'
+     ```
+     并执行 `SET GLOBAL time_zone = '+00:00';`（或择机重启 `mysqld`），防止已有数据库时间字段在重启后突然偏移 +8 小时。
+2. **切换系统时区并重启依赖 `/etc/localtime` 的守护进程**：
+   ```bash
+   sudo timedatectl set-timezone Asia/Shanghai
+   # cron 必须重启才能重新加载 /etc/localtime
+   sudo systemctl restart cron
+   # Nginx 必须完整重启（不可仅用 nginx -s reload），使 master 与 worker 重新调用 tzset()，
+   # 让 $time_local 从 +0000 切换为 +0800
+   sudo systemctl restart nginx
+   # 重启 logrotate.timer 与实时监控服务，使每日轮转对齐本地 00:00-00:03
+   sudo systemctl daemon-reload
+   sudo systemctl restart logrotate.timer
+   sudo systemctl restart nginx-traffic-pulse.service
+   ```
+3. **同步调整 `/etc/cron.d/nginx-traffic-pulse` 触发时间**：
+   - 切换为 `Asia/Shanghai` 后，Cron 表达式按本地时间触发，请参考 `deploy/cron.d.example` 中的 `Mode B`：
+     - 日报：`5 8 * * *`（北京时间 08:05，也可改用 `--period 24h` 获取最近 24 小时滚动快报）
+     - 周报：`15 8 * * 1`（每周一 08:15）
+     - 月报：`30 8 1 * *`（每月 1 日 08:30）
+     - 离线库更新：`10 12 3 * *`（每月 3 日 12:10，`update_mmdb.sh` 内部已使用 `date -u +%Y-%m` 对齐上游发布月份）
+     - `multi_site_dashboard.py`（`*/30 * * * *`）与 `health_sentinel.py`（`*/15 * * * *`）无需改动。
+4. **混合 `+0000` / `+0800` 日志的自动兼容**：
+   - Nginx 重启当天，同一 `.log` 文件前半部分为 `+0000`、后半部分为 `+0800`。本套件的 Python 解析器（`parse_nginx_timestamp`）固定将所有时间戳换算为 `UTC+8` 对比；`generate_goaccess_html()` 在调用 `goaccess` 前会自动通过 `normalize_log_line_to_bjt()` 对临时输入行执行行首时间戳 `+0800` 归一化，绝不修改原始日志，确保转换当天报表图表连续无断层。
+
+## 9. 卸载与回滚
 
 ```bash
 sudo systemctl disable --now nginx-traffic-pulse.service

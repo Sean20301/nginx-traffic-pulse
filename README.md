@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![Zero Frontend JS](https://img.shields.io/badge/Frontend%20JS-0%20B-0F766E.svg)](#为什么选择-nginx-traffic-pulse)
-[![Version](https://img.shields.io/badge/Version-1.1.1-C8102E.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.2.0-C8102E.svg)](CHANGELOG.md)
 
 ---
 
@@ -27,10 +27,10 @@
 
 | 模块 | 文件 | 运行方式 | 核心能力 |
 | :--- | :--- | :--- | :--- |
-| **定时邮件报表引擎** | `src/traffic_report.py` | Cron（日/周/月） | 真实人类 UV/PV、渠道来源（含 AI 助手引荐）、设备/国家/热门页、13 类官方搜索与 AI 爬虫健康度、伪造爬虫 UA 独立隔离统计、中文 GoAccess HTML 附件、SMTP 3 次指数退避重试 |
-| **多站中文门户生成器** | `src/multi_site_dashboard.py` | Cron（每 30 分钟） | 单遍扫描生成多站点今日 / 7 天 / 30 天中文 GoAccess 交互报表、首页全站汇总、每站健康状态灯（正常 / 5xx 异常 / 日志停更）、7 天 AI 官方爬虫与 AI 引荐对比、离线 MMDB 版本展示 |
-| **实时访客与 IP 体检** | `src/live_monitor.py` | systemd 常驻（127.0.0.1） | 倒序分块读取（最高 32 MB，杜绝静默截断）、严格与 GoAccess 对齐的 `GET 200/304` 口径、🔥 高意向买家自动打分与筛选、访客当地时区/作息与 `Accept-Language` / `Sec-Fetch` 交叉核验、跨站 IP 关联查询、HTTP 状态码四色高亮、只读封禁规则一键复制、桌面右侧固定操作列 + 手机端响应式卡片布局、微缓存 + gzip 压缩（体积缩减 >92%） |
-| **多站异常健康哨兵** | `src/health_sentinel.py` | Cron（每 15 分钟） | 100 ms 级全站巡检，仅在真实非扫描 `5xx ≥ 5` 或日志超 6 小时停更时发邮件告警，内置 2 小时冷却防刷屏 |
+| **定时邮件报表引擎** | `src/traffic_report.py` | Cron（日/24h/周/月） | 真实人类 UV/PV、渠道来源（含 AI 助手引荐）、设备/国家/热门页、13 类官方搜索与 AI 爬虫健康度、伪造爬虫 UA 独立隔离统计、支持 `--period 24h` 滚动快报与混合 `+0000`/`+0800` GoAccess 时区归一化、SMTP 3 次指数退避重试 |
+| **多站中文门户生成器** | `src/multi_site_dashboard.py` | Cron（每 30 分钟） | 单遍扫描生成多站点近 24 小时 / 7 天 / 30 天中文 GoAccess 交互报表（兼容 `today.html` 重定向）、首页全站汇总、大日志站点提示、每站健康状态灯（正常 / 5xx 异常 / 日志停更）、7 天 AI 官方爬虫与 AI 引荐对比、离线 MMDB 版本展示 |
+| **实时访客与 IP 体检** | `src/live_monitor.py` | systemd 常驻（127.0.0.1） | 跨轮转归档（`.log` + `-YYYYMMDD` + `.gz`）倒序分块读取（最高 32 MB，杜绝轮转丢数与静默截断）、严格与 GoAccess 对齐的 `GET 200/304` 口径、🔥 高意向买家自动打分与筛选、访客当地时区/作息与 `Accept-Language` / `Sec-Fetch` 交叉核验、近 24h 字节前缀跨站 IP 关联查询、流式 `deque` 内存优化与扫描并发限流、桌面右侧固定操作列 + 手机端响应式卡片布局、微缓存 + gzip 压缩 |
+| **多站异常健康哨兵** | `src/health_sentinel.py` | Cron（每 15 分钟） | 100 ms 级全站跨轮转归档巡检，仅在真实非扫描 `5xx ≥ 5` 或日志超 6 小时停更时发邮件告警，内置 2 小时冷却防刷屏 |
 | **离线库月度更新器** | `scripts/update_mmdb.sh` | Cron（每月 3 日） | 自动下载 DB-IP City & ASN Lite，经 `maxminddb` 校验通过后原子替换并平滑重启实时服务 |
 
 ---
@@ -102,9 +102,11 @@ curl -sS http://127.0.0.1:18790/live/api/health
 sudo NTP_CONFIG=/etc/nginx-traffic-pulse/config.json \
   python3 /opt/nginx-traffic-pulse/src/multi_site_dashboard.py --json-summary
 
-# 测试单站日报生成（不发邮件）
+# 测试单站日报 / 24 小时滚动快报生成（不发邮件）
 sudo NTP_CONFIG=/etc/nginx-traffic-pulse/config.json \
   python3 /opt/nginx-traffic-pulse/src/traffic_report.py --period daily --no-email --json-summary
+sudo NTP_CONFIG=/etc/nginx-traffic-pulse/config.json \
+  python3 /opt/nginx-traffic-pulse/src/traffic_report.py --period 24h --no-email --json-summary
 
 # 测试 10 站健康哨兵（不发邮件）
 sudo NTP_CONFIG=/etc/nginx-traffic-pulse/config.json \
@@ -119,11 +121,11 @@ sudo NTP_CONFIG=/etc/nginx-traffic-pulse/config.json \
 
 | 端点 | 参数 | 说明 |
 | :--- | :--- | :--- |
-| `GET /live/` | `?site=<domain>&win=30m` | 实时监控单页中文界面（自动 gzip 压缩） |
+| `GET /live/` | `?site=<domain>&win=30m` | 实时监控单页中文界面（支持 `win=5m/30m/2h/24h`，`win=today` 自动兼容映射为 `24h`，自动 gzip 压缩） |
 | `GET /live/api/health` | 无 | 健康检查，返回 `{"ok": true, "sites": N, "cache_version": M}` |
-| `GET /live/api/live` | `site`、`window`（`5m`/`30m`/`2h`/`today`）、`category`（`all`/`human`/`high_intent`/`official_bot`/`other_bot`/`scanner`） | 返回当前窗口分流汇总、会话列表（含高意向评分与访问轨迹）、最新原始流水与是否截断标志 |
+| `GET /live/api/live` | `site`、`window`（`5m`/`30m`/`2h`/`24h`，`today` 自动兼容别名）、`category`（`all`/`human`/`high_intent`/`official_bot`/`other_bot`/`scanner`） | 返回当前窗口分流汇总、会话列表（含高意向评分与访问轨迹）、最新原始流水、`max_tail_mb` 与是否截断标志 |
 | `GET /live/api/ip-check` | `ip`、`force`（`0`/`1`） | 混合 IP 深度体检（`force=1` 内置同 IP 60s 冷却 + 全局 20 次/分钟限流） |
-| `GET /live/api/ip-cross-site` | `ip` | 只读查询该 IP 今日在全部已配置站点中的命中分布 |
+| `GET /live/api/ip-cross-site` | `ip` | 只读查询该 IP 过去 24 小时（跨轮转归档）在全部已配置站点中的命中分布，返回 `window`、`window_label` 与 `truncated_sites` |
 
 ---
 

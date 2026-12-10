@@ -108,7 +108,7 @@ def check_sites_health(
             )
             continue
 
-        lines, _trunc, _br = rep.tail_log_since(log_path, since, max_bytes=8 * 1024 * 1024)
+        lines, _trunc, _br = rep.tail_log_files_since(log_path, since, max_bytes=8 * 1024 * 1024)
         count_5xx = 0
         samples: list[str] = []
         for raw in lines:

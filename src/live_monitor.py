@@ -71,13 +71,14 @@ CACHE_TTL_SECONDS = 7 * 86400
 PRUNE_INTERVAL_SECONDS = 6 * 3600
 MEM_CACHE_MAX_SIZE = 4096
 MAX_TAIL_READ_BYTES = 32 * 1024 * 1024  # 32 MB reverse-chunk safety cap
-CROSS_SITE_TAIL_BYTES = 16 * 1024 * 1024
+CROSS_SITE_TAIL_BYTES = 32 * 1024 * 1024
 LIVE_MICRO_CACHE_TTL = 3.0
 FORCE_CHECK_COOLDOWN_SECONDS = 60.0
 MAX_FORCED_CHECKS_PER_MINUTE = 20
 MAX_CONCURRENT_REQUESTS = 16
 REQUEST_SOCKET_TIMEOUT = 15.0
 MAX_REDIRECT_HOPS = 3
+_LOG_SCAN_SEM = threading.BoundedSemaphore(2)
 
 DATACENTER_ORG_KEYWORDS = (
     "amazon",
@@ -749,8 +750,11 @@ def evaluate_cleanliness(intel: dict[str, Any]) -> tuple[str, str]:
         score_txt = f" {int(risk_score)}分" if isinstance(risk_score, (int, float)) else ""
         return ("risk", f"{'/'.join(tags)}{score_txt}")
     if is_dc:
-        score_txt = f" ({int(risk_score)}分)" if isinstance(risk_score, (int, float)) else ""
-        return ("warn", f"机房 IP{score_txt}")
+        if deep and isinstance(risk_score, (int, float)):
+            return ("warn", f"机房 IP ({int(risk_score)}分)")
+        if not deep:
+            return ("warn", "离线初判·机房")
+        return ("warn", "机房特征·未评分")
     if isinstance(risk_score, (int, float)) and risk_score >= 35:
         return ("warn", f"中风险 ({int(risk_score)}分)")
     if deep:
@@ -765,7 +769,7 @@ def classify_live_entry(
 ) -> tuple[str, str]:
     """
     Classify any Nginx log entry into (category, detail_label) aligned with
-    amc_traffic_report.py:
+    traffic_report.py:
       - ('internal', '本机回环')
       - ('scanner', '恶意扫描/探测' | 'wp-login 撞库探测' | '伪造官方爬虫 UA 扫描')
       - ('official_bot', '<CrawlerName>')
@@ -904,6 +908,16 @@ class OfflineGeoAsn:
                 except Exception:
                     self._asn_reader = None
 
+    def close(self) -> None:
+        for reader in (self._city_reader, self._asn_reader):
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+        self._city_reader = None
+        self._asn_reader = None
+
     def lookup(self, ip: str) -> dict[str, Any]:
         country_zh = "Unknown"
         country_code = ""
@@ -985,8 +999,8 @@ class IpIntelService:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.cache_db, timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def _init_db(self) -> None:
@@ -994,6 +1008,7 @@ class IpIntelService:
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS ip_intel (
@@ -1008,6 +1023,10 @@ class IpIntelService:
             finally:
                 conn.close()
         self.prune_expired(force=True)
+
+    def close(self) -> None:
+        self.offline.close()
+        self._executor.shutdown(wait=False)
 
     def prune_expired(self, force: bool = False) -> int:
         now = time.time()
@@ -1324,7 +1343,7 @@ class IpIntelService:
         c_level, c_label = evaluate_cleanliness(out)
 
         if out.get("is_datacenter"):
-            ip_type = "机房 IP"
+            ip_type = "数据中心/云"
             ip_type_code = "datacenter"
         elif out.get("is_mobile"):
             ip_type = "移动蜂窝 IP"
@@ -1362,9 +1381,18 @@ def query_live_data(
     intel_svc: IpIntelService,
     auto_deep_check: bool = True,
     internal_ips: set[str] | None = None,
+    now_bjt: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Build real-time visitor sessions and raw hit stream for a site."""
-    now_bjt = dt.datetime.now(rep.BJT)
+    if window_key == "today":
+        window_key = "24h"
+    if now_bjt is None:
+        now_bjt = dt.datetime.now(rep.BJT)
+    elif now_bjt.tzinfo is None:
+        now_bjt = now_bjt.replace(tzinfo=rep.BJT)
+    else:
+        now_bjt = now_bjt.astimezone(rep.BJT)
+    now_date = now_bjt.date()
     if window_key == "5m":
         since = now_bjt - dt.timedelta(minutes=5)
         window_label = "最近 5 分钟"
@@ -1375,16 +1403,17 @@ def query_live_data(
         since = now_bjt - dt.timedelta(hours=2)
         window_label = "最近 2 小时"
     else:
-        since = dt.datetime(now_bjt.year, now_bjt.month, now_bjt.day, 0, 0, 0, tzinfo=rep.BJT)
-        window_label = "今日 (UTC+8)"
+        window_key = "24h"
+        since = now_bjt - dt.timedelta(hours=24)
+        window_label = "过去 24 小时"
 
     log_path = os.path.join(log_dir, f"{domain}.log")
-    lines, truncated, bytes_read = rep.tail_log_since(log_path, since, max_bytes=MAX_TAIL_READ_BYTES)
+    lines, truncated, bytes_read = rep.tail_log_files_since(log_path, since, max_bytes=MAX_TAIL_READ_BYTES)
     site_hosts = msd.build_site_hosts(domain)
     internal_ips_set = internal_ips if internal_ips is not None else set(rep.DEFAULT_INTERNAL_IPS)
 
-    # First pass: parse entries within window and identify scanner/spoofed-UA crawler IPs
-    parsed_items: list[tuple[rep.LogEntry, str, str]] = []
+    # First pass: parse entries within window into compact tuples and identify scanner/spoofed IPs
+    parsed_items: list[tuple[str, float, dt.date, str, str, str, int, str, str, str, str, str, str, str]] = []
     scanner_ips_in_window: set[str] = set()
     crawler_families_by_ip: dict[str, set[str]] = defaultdict(set)
 
@@ -1400,7 +1429,26 @@ def query_live_data(
         elif cat == "official_bot":
             fam = rep.OFFICIAL_CRAWLER_FAMILIES.get(detail_label, detail_label)
             crawler_families_by_ip[entry.ip].add(fam)
-        parsed_items.append((entry, cat, detail_label))
+        parsed_items.append(
+            (
+                entry.ip,
+                entry.ts_bjt.timestamp(),
+                entry.ts_bjt.date(),
+                entry.ts_bjt.strftime("%H:%M:%S"),
+                entry.method,
+                entry.clean_path,
+                entry.status,
+                entry.referer,
+                entry.ua,
+                entry.accept_lang,
+                entry.sec_fetch_site,
+                entry.sec_fetch_mode,
+                cat,
+                detail_label,
+            )
+        )
+    lines.clear()
+    del lines
 
     spoofed_crawler_ips: set[str] = set(scanner_ips_in_window)
     for ip, fams in crawler_families_by_ip.items():
@@ -1410,17 +1458,32 @@ def query_live_data(
     counts_by_cat: Counter = Counter()
     ips_by_cat: dict[str, set[str]] = defaultdict(set)
     sessions: dict[tuple[str, str], dict[str, Any]] = {}
-    events: list[dict[str, Any]] = []
+    events: deque[dict[str, Any]] = deque(maxlen=150)
 
-    for entry, cat, detail_label in parsed_items:
+    for (
+        ip,
+        ts_epoch,
+        ts_date,
+        ts_time_hms,
+        method,
+        clean_path,
+        status,
+        referer,
+        ua,
+        accept_lang,
+        sec_fetch_site,
+        sec_fetch_mode,
+        cat,
+        detail_label,
+    ) in parsed_items:
         # Unify spoofed-UA crawler hits into scanner so one scanner IP does not pollute official_bot
-        if cat == "official_bot" and entry.ip in spoofed_crawler_ips:
+        if cat == "official_bot" and ip in spoofed_crawler_ips:
             cat = "scanner"
             detail_label = "伪造官方爬虫 UA 扫描"
 
         if cat != "human_other":
             counts_by_cat[cat] += 1
-            ips_by_cat[cat].add(entry.ip)
+            ips_by_cat[cat].add(ip)
 
         # Category filtering (high_intent filters human sessions post-scoring)
         if category_filter == "high_intent":
@@ -1430,36 +1493,34 @@ def query_live_data(
             if cat != category_filter:
                 continue
 
-        device, os_name = rep.classify_device_and_os(entry.ua)
-        browser = detect_browser(entry.ua)
-        ref_info = rep.classify_referer(entry.referer, site_hosts=site_hosts)
+        device, os_name = rep.classify_device_and_os(ua)
+        browser = detect_browser(ua)
+        ref_info = rep.classify_referer(referer, site_hosts=site_hosts)
         source_label = ref_info[1] if ref_info is not None else "站内跳转"
         channel = ref_info[0] if ref_info is not None else "Internal"
 
-        ts_str = entry.ts_bjt.strftime("%H:%M:%S")
-        ts_epoch = entry.ts_bjt.timestamp()
-        ev_lang = rep.parse_accept_language(entry.accept_lang)
+        ts_str = ts_time_hms if ts_date == now_date else f"{ts_date.strftime('%m-%d')} {ts_time_hms}"
+        ua_trunc = ua[:220]
 
         events.append(
             {
                 "time": ts_str,
                 "ts": ts_epoch,
-                "ip": entry.ip,
+                "ip": ip,
                 "category": cat,
                 "category_detail": detail_label,
-                "method": entry.method,
-                "path": entry.clean_path,
-                "status": entry.status,
+                "method": method,
+                "path": clean_path,
+                "status": status,
                 "device": device,
                 "os": os_name,
                 "browser": browser,
-                "lang_primary": ev_lang["primary"] if ev_lang["captured"] else "",
-                "lang_label": ev_lang["label"] if ev_lang["captured"] else "",
-                "sec_fetch_site": entry.sec_fetch_site,
-                "sec_fetch_mode": entry.sec_fetch_mode,
+                "_accept_lang": accept_lang,
+                "sec_fetch_site": sec_fetch_site,
+                "sec_fetch_mode": sec_fetch_mode,
                 "source": source_label,
                 "channel": channel,
-                "ua": entry.ua[:220],
+                "ua": ua_trunc,
             }
         )
 
@@ -1467,11 +1528,11 @@ def query_live_data(
         if cat == "human_other":
             continue
 
-        skey = (entry.ip, cat)
+        skey = (ip, cat)
         sess = sessions.get(skey)
         if sess is None:
             sess = {
-                "ip": entry.ip,
+                "ip": ip,
                 "category": cat,
                 "category_detail": detail_label,
                 "first_time": ts_str,
@@ -1481,39 +1542,39 @@ def query_live_data(
                 "device": device,
                 "os": os_name,
                 "browser": browser,
-                "ua": entry.ua[:220],
-                "accept_lang": entry.accept_lang,
-                "sec_fetch_site": entry.sec_fetch_site,
-                "sec_fetch_mode": entry.sec_fetch_mode,
+                "ua": ua_trunc,
+                "accept_lang": accept_lang,
+                "sec_fetch_site": sec_fetch_site,
+                "sec_fetch_mode": sec_fetch_mode,
                 "sources": Counter(),
                 "channels": set(),
                 "unique_paths": set(),
                 "product_paths": set(),
                 "hit_conversion_path": False,
                 "statuses": Counter(),
-                "trail": [],
+                "trail": deque(maxlen=25),
             }
             sessions[skey] = sess
 
         sess["hits"] += 1
-        sess["statuses"][entry.status] += 1
-        sess["unique_paths"].add(entry.clean_path)
-        if rep.is_product_content_path(entry.clean_path):
-            sess["product_paths"].add(entry.clean_path)
-        if rep.is_high_intent_path(entry.clean_path) or detail_label == "规格书下载":
+        sess["statuses"][status] += 1
+        sess["unique_paths"].add(clean_path)
+        if rep.is_product_content_path(clean_path):
+            sess["product_paths"].add(clean_path)
+        if rep.is_high_intent_path(clean_path) or detail_label == "规格书下载":
             sess["hit_conversion_path"] = True
-        if entry.accept_lang:
-            if not sess["accept_lang"] or (sess["accept_lang"] == "-" and entry.accept_lang != "-"):
-                sess["accept_lang"] = entry.accept_lang
-            elif entry.accept_lang != "-" and ts_epoch >= sess["last_ts"]:
-                sess["accept_lang"] = entry.accept_lang
-        if entry.sec_fetch_site:
-            if not sess["sec_fetch_site"] or (sess["sec_fetch_site"] == "-" and entry.sec_fetch_site != "-"):
-                sess["sec_fetch_site"] = entry.sec_fetch_site
-        if entry.sec_fetch_mode:
-            if not sess["sec_fetch_mode"] or (sess["sec_fetch_mode"] == "-" and entry.sec_fetch_mode != "-"):
-                sess["sec_fetch_mode"] = entry.sec_fetch_mode
-            elif entry.sec_fetch_mode == "navigate":
+        if accept_lang:
+            if not sess["accept_lang"] or (sess["accept_lang"] == "-" and accept_lang != "-"):
+                sess["accept_lang"] = accept_lang
+            elif accept_lang != "-" and ts_epoch >= sess["last_ts"]:
+                sess["accept_lang"] = accept_lang
+        if sec_fetch_site:
+            if not sess["sec_fetch_site"] or (sess["sec_fetch_site"] == "-" and sec_fetch_site != "-"):
+                sess["sec_fetch_site"] = sec_fetch_site
+        if sec_fetch_mode:
+            if not sess["sec_fetch_mode"] or (sess["sec_fetch_mode"] == "-" and sec_fetch_mode != "-"):
+                sess["sec_fetch_mode"] = sec_fetch_mode
+            elif sec_fetch_mode == "navigate":
                 sess["sec_fetch_mode"] = "navigate"
         if ts_epoch >= sess["last_ts"]:
             sess["last_ts"] = ts_epoch
@@ -1521,23 +1582,26 @@ def query_live_data(
             sess["device"] = device
             sess["os"] = os_name
             sess["browser"] = browser
-            sess["ua"] = entry.ua[:220]
+            sess["ua"] = ua_trunc
         if channel != "Internal":
             sess["sources"][source_label] += 1
             sess["channels"].add(channel)
-        if len(sess["trail"]) < 25:
-            sess["trail"].append(
-                {
-                    "time": ts_str,
-                    "method": entry.method,
-                    "status": entry.status,
-                    "path": entry.clean_path,
-                    "source": source_label,
-                }
-            )
+        sess["trail"].append(
+            {
+                "time": ts_str,
+                "method": method,
+                "status": status,
+                "path": clean_path,
+                "source": source_label,
+            }
+        )
+
+    parsed_items.clear()
+    del parsed_items
 
     sorted_sessions = sorted(sessions.values(), key=lambda s: -s["last_ts"])[:150]
-    recent_events = list(reversed(events[-150:]))
+    recent_events = list(reversed(events))
+    events.clear()
 
     # Batch-fetch intel for all distinct IPs in ONE SQLite/RAM lookup
     all_needed_ips = [s["ip"] for s in sorted_sessions] + [ev["ip"] for ev in recent_events]
@@ -1627,6 +1691,9 @@ def query_live_data(
             break
 
     for ev in recent_events:
+        ev_lang = rep.parse_accept_language(ev.pop("_accept_lang", ""))
+        ev["lang_primary"] = ev_lang["primary"] if ev_lang["captured"] else ""
+        ev["lang_label"] = ev_lang["label"] if ev_lang["captured"] else ""
         ev_intel = intel_map.get(ev["ip"]) or intel_svc.get_fast(ev["ip"])
         ev["intel"] = ev_intel
         ev["local_time"] = format_visitor_local_time(
@@ -1642,6 +1709,7 @@ def query_live_data(
         "updated": now_bjt.strftime("%Y-%m-%d %H:%M:%S UTC+8"),
         "truncated": truncated,
         "scanned_mb": round(bytes_read / (1024 * 1024), 2),
+        "max_tail_mb": int(MAX_TAIL_READ_BYTES // (1024 * 1024)),
         "counts": {
             "human_hits": counts_by_cat["human"],
             "human_ips": len(ips_by_cat["human"]),
@@ -1663,18 +1731,34 @@ def query_ip_cross_site(
     log_dir: str,
     sites: list[dict[str, str]],
     internal_ips: set[str] | None = None,
+    now_bjt: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Read-only scan of today's activity for a single IP across all monitored sites."""
-    now_bjt = dt.datetime.now(rep.BJT)
-    today_start = dt.datetime(now_bjt.year, now_bjt.month, now_bjt.day, 0, 0, 0, tzinfo=rep.BJT)
+    """Read-only scan of rolling 24h activity for a single IP across all monitored sites."""
+    if now_bjt is None:
+        now_bjt = dt.datetime.now(rep.BJT)
+    elif now_bjt.tzinfo is None:
+        now_bjt = now_bjt.replace(tzinfo=rep.BJT)
+    else:
+        now_bjt = now_bjt.astimezone(rep.BJT)
+    now_date = now_bjt.date()
+    since = now_bjt - dt.timedelta(hours=24)
     internal_ips_set = internal_ips if internal_ips is not None else set(rep.DEFAULT_INTERNAL_IPS)
     needle = ip + " "
+    prefix_bytes = needle.encode("utf-8")
     matches: list[dict[str, Any]] = []
+    truncated_sites: list[str] = []
 
     for site in sites:
         domain = site["domain"]
         log_path = os.path.join(log_dir, f"{domain}.log")
-        lines, _trunc, _br = rep.tail_log_since(log_path, today_start, max_bytes=CROSS_SITE_TAIL_BYTES)
+        lines, trunc, _br = rep.tail_log_files_since(
+            log_path,
+            since,
+            max_bytes=CROSS_SITE_TAIL_BYTES,
+            line_prefix=prefix_bytes,
+        )
+        if trunc:
+            truncated_sites.append(domain)
         hits = 0
         cats: Counter = Counter()
         statuses: Counter = Counter()
@@ -1684,7 +1768,7 @@ def query_ip_cross_site(
             if not raw.startswith(needle):
                 continue
             entry = rep.parse_log_line(raw)
-            if entry is None or entry.ts_bjt < today_start or entry.ip != ip:
+            if entry is None or entry.ts_bjt < since or entry.ip != ip:
                 continue
             cat, detail = classify_live_entry(entry, internal_ips_set)
             if cat in ("internal", "skip"):
@@ -1692,8 +1776,10 @@ def query_ip_cross_site(
             hits += 1
             cats[detail if cat in ("official_bot", "scanner") else cat] += 1
             statuses[str(entry.status)] += 1
-            latest_time = entry.ts_bjt.strftime("%H:%M:%S")
+            hms = entry.ts_bjt.strftime("%H:%M:%S")
+            latest_time = hms if entry.ts_bjt.date() == now_date else f"{entry.ts_bjt.strftime('%m-%d')} {hms}"
             latest_path = entry.clean_path
+        lines.clear()
         if hits > 0:
             matches.append(
                 {
@@ -1710,9 +1796,12 @@ def query_ip_cross_site(
     matches.sort(key=lambda m: -m["hits"])
     return {
         "ip": ip,
-        "date": today_start.strftime("%Y-%m-%d"),
+        "window": "24h",
+        "window_label": "过去 24 小时",
+        "date": f"{since.strftime('%m-%d %H:%M')} ~ {now_bjt.strftime('%m-%d %H:%M UTC+8')}",
         "sites_hit": len(matches),
         "total_hits": sum(m["hits"] for m in matches),
+        "truncated_sites": truncated_sites,
         "matches": matches,
     }
 
@@ -1777,10 +1866,12 @@ def render_live_ui_html(
   .table-wrap {{ overflow-x:auto; }}
   table {{ width:100%; border-collapse:collapse; font-size:13px; }}
   th {{ background:#F8FAFC; color:#475569; font-weight:600; text-align:left; padding:9px 10px; border-bottom:1px solid #CBD5E1; white-space:nowrap; }}
+  table.live-tbl th {{ white-space:normal; word-break:keep-all; line-height:1.35; }}
+  table.live-tbl th.actions-col {{ white-space:nowrap; }}
   td {{ padding:9px 10px; border-bottom:1px solid #EEF2F6; vertical-align:top; }}
   tr:hover td {{ background:#FAFBFD; }}
-  .path-cell {{ max-width:240px; min-width:140px; }}
-  .path-url {{ overflow-wrap:anywhere; word-break:break-word; }}
+  .path-cell {{ min-width:210px; max-width:340px; }}
+  .path-url {{ overflow-wrap:break-word; word-break:break-word; }}
   .actions-col {{ position:sticky; right:0; background:var(--card); box-shadow:-6px 0 12px -8px rgba(15,23,42,.18); z-index:2; white-space:nowrap; }}
   th.actions-col {{ background:#F8FAFC; z-index:3; }}
   tr:hover td.actions-col {{ background:#FAFBFD; }}
@@ -1816,6 +1907,9 @@ def render_live_ui_html(
   .cross-tbl th, .cross-tbl td {{ padding:5px 8px; }}
   .live-dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; background:#22C55E; margin-right:6px; }}
   .tab-sep {{ width:1px; background:#CBD5E1; margin:0 4px; }}
+  @media (max-width: 1180px) {{
+    .path-cell {{ min-width:170px; max-width:250px; }}
+  }}
   @media (max-width: 960px) {{
     .stats-grid {{ grid-template-columns:repeat(2, minmax(0,1fr)); }}
     .path-cell {{ max-width:200px; }}
@@ -1874,7 +1968,7 @@ def render_live_ui_html(
       <button class="pill-btn" data-win="5m">最近 5 分钟</button>
       <button class="pill-btn active" data-win="30m">最近 30 分钟</button>
       <button class="pill-btn" data-win="2h">最近 2 小时</button>
-      <button class="pill-btn" data-win="today">今日</button>
+      <button class="pill-btn" data-win="24h">过去 24 小时</button>
       <button id="auto-btn" class="pill-btn active"><span class="live-dot"></span>每 5 秒刷新</button>
       <span id="updated-at" style="font-size:12px;color:#94A3B8;">加载中...</span>
     </div>
@@ -1935,10 +2029,13 @@ def render_live_ui_html(
 
 <script>
 (function() {{
+  const $ = id => document.getElementById(id);
+  const qa = s => document.querySelectorAll(s);
   const params = new URLSearchParams(location.search);
+  const reqWin = params.get('win');
   let state = {{
     site: params.get('site') || '{html.escape(default_site)}',
-    win: params.get('win') || '30m',
+    win: (reqWin === 'today' ? '24h' : reqWin) || '30m',
     cat: 'all',
     view: 'sessions',
     auto: true,
@@ -1946,7 +2043,7 @@ def render_live_ui_html(
     lastData: null
   }};
 
-  const siteSel = document.getElementById('site-select');
+  const siteSel = $('site-select');
   if ([...siteSel.options].some(o => o.value === state.site)) {{
     siteSel.value = state.site;
   }} else if (siteSel.options.length) {{
@@ -1964,11 +2061,11 @@ def render_live_ui_html(
   }}
 
   function syncLinks() {{
-    document.getElementById('ga-link').href = '../sites/' + encodeURIComponent(state.site) + '/7d.html';
-    document.querySelectorAll('[data-win]').forEach(b => b.classList.toggle('active', b.dataset.win === state.win));
-    document.querySelectorAll('[data-cat-tab]').forEach(b => b.classList.toggle('active', b.dataset.catTab === state.cat));
-    document.querySelectorAll('.stat-card').forEach(c => c.classList.toggle('active', c.dataset.cat === state.cat));
-    document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+    $('ga-link').href = '../sites/' + encodeURIComponent(state.site) + '/7d.html';
+    qa('[data-win]').forEach(b => b.classList.toggle('active', b.dataset.win === state.win));
+    qa('[data-cat-tab]').forEach(b => b.classList.toggle('active', b.dataset.catTab === state.cat));
+    qa('.stat-card').forEach(c => c.classList.toggle('active', c.dataset.cat === state.cat));
+    qa('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
   }}
 
   function catBadge(cat, detail, disguised, highIntent, reasons, disguisedReasons) {{
@@ -2051,11 +2148,11 @@ def render_live_ui_html(
   }}
 
   function renderTable(data) {{
-    const container = document.getElementById('table-container');
+    const container = $('table-container');
     if (state.view === 'sessions') {{
       const rows = data.sessions || [];
       if (!rows.length) {{
-        container.innerHTML = '<div style="padding:36px;text-align:center;color:#64748B;">当前时间窗口与筛选条件下暂无访客记录，可切换时间范围（如「最近 2 小时」或「今日」）。</div>';
+        container.innerHTML = '<div style="padding:36px;text-align:center;color:#64748B;">当前窗口与筛选条件下暂无访客记录，可切换时间范围（如「最近 2 小时」或「过去 24 小时」）。</div>';
         return;
       }}
       let h = '<table class="live-tbl"><thead><tr><th>最近活跃</th><th>访客类型</th><th>IP / 归属地 / 当地时间</th><th>IP 体检（干净度 / 机房 / 广播）</th><th>设备 / 浏览器语言</th><th>来源 / 最近访问页</th><th class="actions-col">操作</th></tr></thead><tbody>';
@@ -2130,24 +2227,24 @@ def render_live_ui_html(
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
       state.lastData = data;
-      document.getElementById('updated-at').textContent = '更新：' + data.updated + ' · 扫尾 ' + data.scanned_mb + ' MB';
+      $('updated-at').textContent = '更新：' + data.updated + ' · 扫尾 ' + data.scanned_mb + ' MB';
       const c = data.counts;
-      document.getElementById('c-human').textContent = c.human_ips + ' IP / ' + c.human_hits + ' PV';
-      document.getElementById('c-official').textContent = c.official_bot_ips + ' IP / ' + c.official_bot_hits + ' 次';
-      document.getElementById('c-bot').textContent = c.other_bot_ips + ' IP / ' + c.other_bot_hits + ' 次';
-      document.getElementById('c-scanner').textContent = c.scanner_ips + ' IP / ' + c.scanner_hits + ' 次';
-      document.getElementById('tab-high-intent').textContent = '🔥 高意向买家 (' + (c.high_intent_ips || 0) + ')';
+      $('c-human').textContent = c.human_ips + ' IP / ' + c.human_hits + ' PV';
+      $('c-official').textContent = c.official_bot_ips + ' IP / ' + c.official_bot_hits + ' 次';
+      $('c-bot').textContent = c.other_bot_ips + ' IP / ' + c.other_bot_hits + ' 次';
+      $('c-scanner').textContent = c.scanner_ips + ' IP / ' + c.scanner_hits + ' 次';
+      $('tab-high-intent').textContent = '🔥 高意向买家 (' + (c.high_intent_ips || 0) + ')';
 
-      const tw = document.getElementById('trunc-warn');
+      const tw = $('trunc-warn');
       if (data.truncated) {{
         tw.style.display = 'block';
-        tw.textContent = '⚠️ 当前站点「' + data.window_label + '」日志体积超过 32 MB 尾读安全上限，已展示最近 ' + data.scanned_mb + ' MB 数据；完整全天汇总请查看 GoAccess 报表。';
+        tw.textContent = '⚠️ 当前站点「' + data.window_label + '」日志超出 32 MB 尾读安全上限，仅展示最近 ' + data.scanned_mb + ' MB；完整汇总请看 GoAccess 报表。';
       }} else {{
         tw.style.display = 'none';
       }}
       renderTable(data);
     }} catch (err) {{
-      document.getElementById('updated-at').textContent = '刷新异常：' + err.message;
+      $('updated-at').textContent = '刷新异常：' + err.message;
     }}
   }}
 
@@ -2172,15 +2269,18 @@ def render_live_ui_html(
   }}
 
   function showManualResult(intel, cross) {{
-    const box = document.getElementById('manual-res');
+    const box = $('manual-res');
     const loc = intel.city && intel.city !== '-' ? (intel.country + ' · ' + intel.city) : (intel.country || 'Unknown');
     const cdNote = intel.cooldown ? ' <span class="tag t-neutral">60s 冷却中 · 已返回缓存</span>' : '';
     let crossHtml = '';
     if (cross && cross.matches) {{
+      const tn = (cross.truncated_sites && cross.truncated_sites.length)
+        ? (' <span class="muted">（超 32 MB：' + esc(cross.truncated_sites.join(', ')) + '）</span>')
+        : '';
       if (cross.matches.length) {{
         crossHtml =
-          '<div style="margin-top:10px;"><strong>今日跨站关联命中（' + cross.sites_hit + ' 站 / 共 ' + cross.total_hits + ' 次）：</strong>' +
-          '<div class="cross-wrap"><table class="cross-tbl"><thead><tr><th>站点</th><th>今日命中</th><th>主要类型</th><th>状态码</th><th>最近路径</th></tr></thead><tbody>' +
+          '<div style="margin-top:10px;"><strong>近 24h 跨站关联命中（' + cross.sites_hit + ' 站 / 共 ' + cross.total_hits + ' 次）' + tn + '：</strong>' +
+          '<div class="cross-wrap"><table class="cross-tbl"><thead><tr><th>站点</th><th>24h 命中</th><th>主要类型</th><th>状态码</th><th>最近路径</th></tr></thead><tbody>' +
           cross.matches.map(m =>
             '<tr><td><strong>' + esc(m.domain) + '</strong> <span class="muted">(' + esc(m.label) + ')</span></td>' +
             '<td class="mono">' + m.hits + '</td>' +
@@ -2190,7 +2290,7 @@ def render_live_ui_html(
           ).join('') +
           '</tbody></table></div></div>';
       }} else {{
-        crossHtml = '<div class="muted" style="margin-top:8px;">今日在全部监控站点中暂无该 IP 记录。</div>';
+        crossHtml = '<div class="muted" style="margin-top:8px;">近 24h 在全部监控站点中暂无该 IP 记录。' + tn + '</div>';
       }}
     }}
 
@@ -2250,30 +2350,30 @@ def render_live_ui_html(
       return;
     }}
     if (ev.target.closest('[data-close-manual]')) {{
-      document.getElementById('manual-res').style.display = 'none';
+      $('manual-res').style.display = 'none';
     }}
   }});
 
   siteSel.addEventListener('change', () => {{ state.site = siteSel.value; state.expanded.clear(); syncLinks(); fetchLive(); }});
-  document.querySelectorAll('[data-win]').forEach(b => b.addEventListener('click', () => {{ state.win = b.dataset.win; syncLinks(); fetchLive(); }}));
-  document.querySelectorAll('[data-cat-tab]').forEach(b => b.addEventListener('click', () => {{ state.cat = b.dataset.catTab; syncLinks(); fetchLive(); }}));
-  document.querySelectorAll('.stat-card').forEach(c => c.addEventListener('click', () => {{
+  qa('[data-win]').forEach(b => b.addEventListener('click', () => {{ state.win = b.dataset.win; syncLinks(); fetchLive(); }}));
+  qa('[data-cat-tab]').forEach(b => b.addEventListener('click', () => {{ state.cat = b.dataset.catTab; syncLinks(); fetchLive(); }}));
+  qa('.stat-card').forEach(c => c.addEventListener('click', () => {{
     state.cat = (state.cat === c.dataset.cat) ? 'all' : c.dataset.cat;
     syncLinks(); fetchLive();
   }}));
-  document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => {{ state.view = b.dataset.view; syncLinks(); if (state.lastData) renderTable(state.lastData); }}));
+  qa('[data-view]').forEach(b => b.addEventListener('click', () => {{ state.view = b.dataset.view; syncLinks(); if (state.lastData) renderTable(state.lastData); }}));
 
-  const autoBtn = document.getElementById('auto-btn');
+  const autoBtn = $('auto-btn');
   autoBtn.addEventListener('click', () => {{
     state.auto = !state.auto;
     autoBtn.classList.toggle('active', state.auto);
     autoBtn.innerHTML = state.auto ? '<span class="live-dot"></span>每 5 秒刷新' : '已暂停自动刷新';
   }});
 
-  document.getElementById('manual-btn').addEventListener('click', () => {{
-    const ip = document.getElementById('manual-ip').value.trim();
+  $('manual-btn').addEventListener('click', () => {{
+    const ip = $('manual-ip').value.trim();
     if (!ip) return;
-    inspectIp(ip, document.getElementById('manual-btn'));
+    inspectIp(ip, $('manual-btn'));
   }});
 
   syncLinks();
@@ -2329,9 +2429,9 @@ def create_handler(
     ui_html_bytes = render_live_ui_html(sites, portal_domain=portal_domain).encode("utf-8")
     ui_html_gzip = gzip.compress(ui_html_bytes, compresslevel=6)
 
-    # Short-lived response micro-cache keyed by (domain, window, cat) -> (cached_at, sig, raw_json, gz_json)
+    # Short-lived response micro-cache keyed by (domain, window, cat) -> (cached_at, sig, gz_json)
     live_cache_lock = threading.Lock()
-    live_cache: dict[tuple[str, str, str], tuple[float, tuple[int, int, int], bytes, bytes]] = {}
+    live_cache: dict[tuple[str, str, str], tuple[float, tuple[int, int, int], bytes]] = {}
 
     def _log_signature(domain: str) -> tuple[int, int, int]:
         p = os.path.join(log_dir, f"{domain}.log")
@@ -2357,21 +2457,23 @@ def create_handler(
             precompressed_gz: bytes | None = None,
         ) -> None:
             use_gz = self._accepts_gzip() and (precompressed_gz is not None or len(body) >= 512)
-            payload = (
-                precompressed_gz
-                if (use_gz and precompressed_gz is not None)
-                else (gzip.compress(body, compresslevel=5) if use_gz else body)
-            )
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(payload)))
             if use_gz:
-                self.send_header("Content-Encoding", "gzip")
-                self.send_header("Vary", "Accept-Encoding")
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-            self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
-            self.end_headers()
-            self.wfile.write(payload)
+                payload = precompressed_gz if precompressed_gz is not None else gzip.compress(body, compresslevel=5)
+            else:
+                payload = body if (body or precompressed_gz is None) else gzip.decompress(precompressed_gz)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                if use_gz:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
+                self.end_headers()
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _send_json(self, status: int, obj: Any) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -2400,7 +2502,9 @@ def create_handler(
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unknown site domain"})
                     return
                 window_key = (qs.get("window", ["30m"])[0]).strip()
-                if window_key not in ("5m", "30m", "2h", "today"):
+                if window_key == "today":
+                    window_key = "24h"
+                if window_key not in ("5m", "30m", "2h", "24h"):
                     window_key = "30m"
                 cat = (qs.get("category", ["all"])[0]).strip()
                 if cat not in ("all", "human", "high_intent", "official_bot", "other_bot", "scanner"):
@@ -2412,23 +2516,24 @@ def create_handler(
                 with live_cache_lock:
                     cached = live_cache.get(ckey)
                     if cached is not None and cached[1] == sig and (now - cached[0]) <= LIVE_MICRO_CACHE_TTL:
-                        self._send(HTTPStatus.OK, "application/json; charset=utf-8", cached[2], precompressed_gz=cached[3])
+                        self._send(HTTPStatus.OK, "application/json; charset=utf-8", b"", precompressed_gz=cached[2])
                         return
 
-                payload = query_live_data(
-                    domain=domain,
-                    window_key=window_key,
-                    category_filter=cat,
-                    log_dir=log_dir,
-                    intel_svc=intel_svc,
-                    auto_deep_check=True,
-                    internal_ips=internal_ips,
-                )
+                with _LOG_SCAN_SEM:
+                    payload = query_live_data(
+                        domain=domain,
+                        window_key=window_key,
+                        category_filter=cat,
+                        log_dir=log_dir,
+                        intel_svc=intel_svc,
+                        auto_deep_check=True,
+                        internal_ips=internal_ips,
+                    )
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 gz = gzip.compress(raw, compresslevel=5)
                 with live_cache_lock:
-                    live_cache[ckey] = (time.monotonic(), sig, raw, gz)
-                    if len(live_cache) > 80:
+                    live_cache[ckey] = (time.monotonic(), sig, gz)
+                    if len(live_cache) > 24:
                         oldest = min(live_cache.items(), key=lambda kv: kv[1][0])[0]
                         live_cache.pop(oldest, None)
                 self._send(HTTPStatus.OK, "application/json; charset=utf-8", raw, precompressed_gz=gz)
@@ -2453,7 +2558,8 @@ def create_handler(
                 except ValueError:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid IP address"})
                     return
-                result = query_ip_cross_site(ip=ip, log_dir=log_dir, sites=sites, internal_ips=internal_ips)
+                with _LOG_SCAN_SEM:
+                    result = query_ip_cross_site(ip=ip, log_dir=log_dir, sites=sites, internal_ips=internal_ips)
                 self._send_json(HTTPStatus.OK, result)
                 return
 
@@ -2506,6 +2612,7 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()
+        intel_svc.close()
     return 0
 
 

@@ -5,6 +5,27 @@ All notable changes to **Nginx Traffic Pulse** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-10
+
+### Added & Changed
+- **Unified Rolling 24-Hour Window (`24h`) Across All Modules**:
+  - `src/live_monitor.py`: Unified the long window to `"24h"` (`过去 24 小时` rolling window) in UI controls, `/live/api/live`, and `/live/api/ip-cross-site` (`CROSS_SITE_TAIL_BYTES = 32 * 1024 * 1024`), while preserving `"today"` / `?win=today` as backward-compatible aliases to `"24h"`. Added `max_tail_mb` in `/api/live` and `window`, `window_label`, `truncated_sites` in `/api/ip-cross-site`, plus cross-midnight `%m-%d %H:%M:%S` timestamp disambiguation.
+  - `src/multi_site_dashboard.py`: Replaced `today` with `24h` (`近 24 小时` rolling 24h) in `RANGE_DEFS`, overview metrics, and `/sites/<domain>/24h.html`, while generating a static meta-refresh redirect at `/sites/<domain>/today.html`, keeping `buckets["today"]` / `today_uv` / `today_pv` aliases, and adding `large_log_warning` detection (`>= 100 MB` total or `>= 24 MB` 24h active logs).
+  - `src/traffic_report.py`: Added `--period 24h` (`24小时快报`) and `--as-of` deterministic timestamp override for rolling 24-hour email briefings while keeping calendar-day `daily` (`昨日全天 24 小时`), `weekly`, and `monthly` archive reports intact.
+- **Rotated & Compressed Log Tailing (`src/traffic_report.py`, `src/live_monitor.py`, `src/health_sentinel.py`)**:
+  - Added `_archive_sort_key` and `tail_log_files_since` supporting newest-first reverse-chunk tailing across active `.log`, uncompressed rotated archives (`-YYYYMMDD`, `.1`), and `.gz` archives with raw-byte `line_prefix` pre-filtering, immediate `< since_bjt` line discard in `.gz`, and defensive `(OSError, EOFError, gzip.BadGzipFile)` handling. Eliminates silent data loss across midnight/morning `logrotate` boundaries.
+  - Hardened `iter_log_lines()` against mid-scan file rotation or truncated `.gz` archives.
+- **Mixed `+0000` / `+0800` GoAccess Compatibility (`src/traffic_report.py`)**:
+  - Added line-start-anchored `normalize_log_line_to_bjt()` used in `generate_goaccess_html()` temporary inputs so GoAccess hourly/daily distributions remain accurate on days when Nginx switches between UTC (`+0000`) and `Asia/Shanghai` (`+0800`).
+- **Memory & Concurrency Optimizations (`src/live_monitor.py`)**:
+  - Released `tail_log_since` / `tail_log_files_since` byte buffers immediately, stored compact tuples in `parsed_items` and cleared `lines` / `parsed_items` between passes, bounded `events` (`deque(maxlen=150)`) with deferred `parse_accept_language()`, bounded session `trail` (`deque(maxlen=25)`), added `BoundedSemaphore(2)` heavy-scan concurrency guard, capped `live_cache` at 24 gzip-only entries, silenced `(BrokenPipeError, ConnectionResetError)` disconnects, executed `PRAGMA journal_mode=WAL` once in `_init_db()` with short-lived connections, and added `IpIntelService.close()` / `OfflineGeoAsn.close()` cleanup.
+- **UI & CSS Fixes with 0 B Net Added JS (`src/live_monitor.py`)**:
+  - Fixed duplicate `机房 IP` badges by distinguishing offline (`离线初判·机房`), unrated deep-checked (`机房特征·未评分`), and type (`数据中心/云`) labels.
+  - Fixed desktop URL column collapse and table header squeezing via pure-CSS `table.live-tbl th` wrapping and `.path-cell` / `.path-url` (`overflow-wrap: break-word`) rules.
+- **Deployment & Documentation Updates**:
+  - Raised `MemoryMax=512M` in `deploy/live-monitor.service.example` and `docs/SECURITY.md` with Linux cgroup v2 MMDB mmap page cache (~129 MB) headroom notes.
+  - Added UTC vs `Asia/Shanghai` dual-mode schedule examples in `deploy/cron.d.example` and a complete `Asia/Shanghai` timezone migration & mixed-offset guide in `docs/DEPLOYMENT.md` and `docs/ARCHITECTURE.md`.
+
 ## [1.1.1] - 2026-12-03
 
 ### Fixed & Improved

@@ -29,14 +29,26 @@
 > **为什么按“厂商家族”而不是按“爬虫名”判断轮换？**  
 > 真实 OpenAI 出口 IP 可能同时发送 `GPTBot` 与 `OAI-SearchBot`（同属 `OpenAI` 家族），真实 Google 出口可能同时发送 `Googlebot` 与 `Google-Extended`（同属 `Google` 家族）。按厂商家族聚合既能放行真实官方爬虫，又能 100% 捕获同一扫描器冒充 Google + OpenAI + Anthropic 轮换探测的行为。
 
-## 3. 倒序分块尾读与性能优化
+## 3. 跨轮转归档倒序尾读、内存优化与 24 小时窗口统一（v1.2.0+）
 
-- **倒序分块尾读（`tail_log_since`）**：从文件末尾按 256 KB 分块回溯，遇到时间戳早于目标窗口 `since_bjt` 立即停止。常规站点 30 分钟窗口仅需读取几百 KB；即便大流量站切换「今日」，也可动态读取至多 32 MB 而不静默丢数据（超过 32 MB 时显式返回 `truncated: true`）。
+- **跨轮转归档倒序分块尾读（`tail_log_files_since`）**：
+  - 通过 `_archive_sort_key()` 将日期后缀归档（`-YYYYMMDD(.gz)`）与序号归档（`.N(.gz)`）按从旧到新统一排序，主日志文件（`.log`）永远位于最后（最新）。
+  - 从最新文件开始按 256 KB 分块倒序读取：若当前活动 `.log` 在 `logrotate` 刚轮转后已无早于 `since_bjt` 的历史记录，自动无缝接续上一个未压缩归档（如 `-YYYYMMDD` / `.1`），必要时再按行流式解压 `.gz` 归档（立即丢弃早于 `since_bjt` 的旧行，并防御 `OSError`/`EOFError`/`BadGzipFile`），彻底消除跨日/轮转后的静默丢数。
+  - 保留 `tail_log_since()` 向后兼容；支持 `line_prefix` 原始字节前缀预过滤（用于 `/api/ip-cross-site` 在解码 UTF-8 之前直接跳过 99.9% 不匹配行）。
+- **流式内存控制与并发保护（`src/live_monitor.py`）**：
+  - 分块读取与两遍扫描之间立即释放 `chunks`、`raw`、`lines` 与精简元组列表 `parsed_items`（不保留原始整行文本与完整路径）。
+  - 原始流水 `events` 使用 `collections.deque(maxlen=150)` 有界队列，并将 `parse_accept_language()` 推迟至仅对最终保留的最多 150 条记录执行；会话轨迹 `trail` 使用 `deque(maxlen=25)` 保证始终反映最新访问状态。
+  - 使用 `threading.BoundedSemaphore(2)` 限制并发大日志扫描数量；`/api/live` 微缓存缩减至最多 24 条且仅保存 `gzip` 压缩字节；`IpIntelService` 仅在 `_init_db()` 执行一次 `PRAGMA journal_mode=WAL`，业务查询采用短连接并在 `finally:` 关闭。
+- **统一「过去 24 小时（`24h`）」滚动窗口**：
+  - `live_monitor.py`（`window=24h` + `today` 兼容别名）、`multi_site_dashboard.py`（`24h.html` + `today.html` 静态跳转 + `large_log_warning` 大日志提示）与 `traffic_report.py`（`--period 24h` + `--as-of`）统一提供跨午夜准确的 24 小时滚动窗口，同时完整保留 `daily`/`weekly`/`monthly` 自然日历周期报表。
+- **混合 `+0000` / `+0800` 日志与 GoAccess 兼容（`normalize_log_line_to_bjt`）**：
+  - 所有 Python 解析器统一将日志时间戳转换至固定 `UTC+8`（`BJT`），不依赖宿主 `/etc/localtime`。
+  - 当服务器从 UTC 切换为 `Asia/Shanghai` 当天，同一日志中可能同时存在 `+0000` 与 `+0800` 记录。`generate_goaccess_html()` 在写入临时分析文件前通过行首锚定的 `normalize_log_line_to_bjt()` 将前导 `[ts]` 统一规范为 `+0800`（绝不修改原日志文件或 URL/UA 中的方括号），确保 GoAccess 小时图表连续准确。
 - **混合缓存架构（`IpIntelService`）**：
   - L1：进程内 `OrderedDict` LRU 缓存（上限 4,000 条，微秒级命中）；
   - L2：WAL 模式 SQLite（`/var/lib/nginx-traffic-pulse/ip_intel_cache.db`），单次 `/api/live` 请求合并全部去重 IP 做单条 `SELECT ... WHERE ip IN (...)` 批量查询，每 6 小时自动清理超 7 天过期行；
   - L3：离线 DB-IP City + ASN MMDB（零网络延迟初判），新真人 IP 异步提交 4 线程后台队列做深度检查。
-- **传输优化**：`/api/live` 内置基于 `(log_size, log_mtime_ns, intel_version)` 的 3 秒微缓存，配合按需 `gzip` 压缩（典型 JSON 体积从 ~300 KB 降至 ~20 KB，缩减 92%–96%）。
+- **传输优化**：`/api/live` 内置基于 `(log_size, log_mtime_ns, intel_version)` 的 3 秒微缓存，配合按需 `gzip` 压缩（典型 JSON 体积缩减 92%–96%）。
 
 ## 4. 零 JS 扩展日志解析、访客时区与地域语言交叉核验（v1.1.0+）
 

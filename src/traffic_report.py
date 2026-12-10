@@ -6,7 +6,7 @@ Reads Nginx combined access logs (plain .log and rotated .gz archives) in strict
 read-only mode, splits real human visitors from official search/AI crawlers and
 security scanner noise (including spoofed-UA crawler isolation), enriches visitor
 IPs with offline DB-IP City & ASN MMDB databases, generates an interactive
-GoAccess HTML attachment, and emails Daily / Weekly / Monthly reports via STARTTLS SMTP.
+GoAccess HTML attachment, and emails Daily / 24h / Weekly / Monthly reports via STARTTLS SMTP.
 
 Zero CMS plugin footprint. Zero frontend JS. Zero Nginx/DB mutations.
 """
@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
@@ -620,9 +621,43 @@ class PeriodWindow:
     range_display: str
 
 
-def compute_period_window(period: str, ref_date_bjt: dt.date | None = None) -> PeriodWindow:
+def compute_period_window(
+    period: str,
+    ref_date_bjt: dt.date | None = None,
+    now_bjt: dt.datetime | None = None,
+) -> PeriodWindow:
     """Compute target & previous reporting windows in Beijing Time (UTC+8)."""
-    today = ref_date_bjt or dt.datetime.now(BJT).date()
+    if period == "24h":
+        if now_bjt is None:
+            end = dt.datetime.now(BJT)
+        elif now_bjt.tzinfo is None:
+            end = now_bjt.replace(tzinfo=BJT)
+        else:
+            end = now_bjt.astimezone(BJT)
+        end = end.replace(microsecond=0)
+        start = end - dt.timedelta(hours=24)
+        prev_end = start
+        prev_start = start - dt.timedelta(hours=24)
+        return PeriodWindow(
+            period="24h",
+            label_zh="24小时快报",
+            start_bjt=start,
+            end_bjt=end,
+            prev_start_bjt=prev_start,
+            prev_end_bjt=prev_end,
+            slug=end.strftime("%Y-%m-%d_%H%M"),
+            range_display=(
+                f"{start.strftime('%Y-%m-%d %H:%M')} 至 "
+                f"{end.strftime('%Y-%m-%d %H:%M')} (过去 24 小时 · UTC+8)"
+            ),
+        )
+
+    if ref_date_bjt is not None:
+        today = ref_date_bjt
+    elif now_bjt is not None:
+        today = (now_bjt.replace(tzinfo=BJT) if now_bjt.tzinfo is None else now_bjt.astimezone(BJT)).date()
+    else:
+        today = dt.datetime.now(BJT).date()
 
     if period == "daily":
         target_day = today - dt.timedelta(days=1)
@@ -698,6 +733,27 @@ def parse_nginx_timestamp(ts_str: str) -> dt.datetime | None:
         return parsed.astimezone(BJT)
     except ValueError:
         return None
+
+
+_LEADING_LOG_TS_RE = re.compile(r"^(\S+\s+\S+\s+\S+\s+\[)([^\]]+)(\])")
+
+
+def normalize_log_line_to_bjt(raw_line: str) -> str:
+    """
+    Rewrite ONLY the leading Nginx log timestamp '[DD/Mon/YYYY:HH:MM:SS +zzzz]'
+    to '+0800' (BJT) for GoAccess compatibility across +0000/+0800 transition days.
+    Anchored strictly at line start so bracketed dates inside URLs/UAs are untouched.
+    """
+    m = _LEADING_LOG_TS_RE.match(raw_line)
+    if not m:
+        return raw_line
+    ts_raw = m.group(2)
+    if ts_raw.endswith(" +0800"):
+        return raw_line
+    ts_bjt = parse_nginx_timestamp(ts_raw)
+    if ts_bjt is None:
+        return raw_line
+    return f"{m.group(1)}{ts_bjt.strftime('%d/%b/%Y:%H:%M:%S +0800')}{m.group(3)}{raw_line[m.end():]}"
 
 
 def parse_log_line(raw_line: str) -> LogEntry | None:
@@ -951,26 +1007,49 @@ class GeoLookup:
                 pass
 
 
-def discover_log_files(primary_log: str) -> list[str]:
-    """Return primary log plus any rotated archives matching '<primary_log>-*' or '<primary_log>.*'."""
-    files: list[str] = []
-    if os.path.isfile(primary_log):
-        files.append(primary_log)
+_DATEEXT_SUFFIX_RE = re.compile(r"^-(\d{8})(\.gz)?$")
+_NUMEXT_SUFFIX_RE = re.compile(r"^\.(\d+)(\.gz)?$")
 
+
+def _archive_sort_key(path: str, base_name: str) -> tuple[int, int, int]:
+    """
+    Return a homogeneous 3-int tuple sorting archives oldest -> newest:
+      - -YYYYMMDD(.gz): (0, int(YYYYMMDD), 0 if .gz else 1)
+      - .N(.gz)       : (1, -int(N), 0 if .gz else 1)
+      - fallback      : (2, int(mtime), 0)
+    """
+    name = os.path.basename(path)
+    suffix = name[len(base_name) :] if name.startswith(base_name) else name
+    m_date = _DATEEXT_SUFFIX_RE.fullmatch(suffix)
+    if m_date:
+        return (0, int(m_date.group(1)), 0 if m_date.group(2) else 1)
+    m_num = _NUMEXT_SUFFIX_RE.fullmatch(suffix)
+    if m_num:
+        return (1, -int(m_num.group(1)), 0 if m_num.group(2) else 1)
+    try:
+        mtime = int(os.path.getmtime(path))
+    except OSError:
+        mtime = 0
+    return (2, mtime, 0)
+
+
+def discover_log_files(primary_log: str) -> list[str]:
+    """Return rotated archives ordered oldest -> newest, with primary_log always last."""
     parent = os.path.dirname(primary_log) or "."
     base = os.path.basename(primary_log)
-    for candidate in sorted(glob.glob(os.path.join(parent, f"{base}*"))):
+    archived: list[str] = []
+    for candidate in glob.glob(os.path.join(parent, f"{base}*")):
         if candidate == primary_log:
             continue
         if candidate.endswith(".error.log") or ".error.log" in candidate:
             continue
         if os.path.isfile(candidate):
-            files.append(candidate)
+            archived.append(candidate)
 
-    # Read archived files first (older), primary log last (newest)
-    archived = [f for f in files if f != primary_log]
-    result = archived + ([primary_log] if primary_log in files else [])
-    return result
+    archived.sort(key=lambda p: _archive_sort_key(p, base))
+    if os.path.isfile(primary_log):
+        archived.append(primary_log)
+    return archived
 
 
 def is_high_intent_path(clean_path: str) -> bool:
@@ -1056,6 +1135,7 @@ def tail_log_since(
 
     chunks.reverse()
     raw = b"".join(chunks)
+    chunks.clear()
     if pos > 0:
         # Drop partial leading line when we started mid-file
         first_nl = raw.find(b"\n")
@@ -1065,17 +1145,182 @@ def tail_log_since(
             raw = b""
 
     lines = raw.decode("utf-8", errors="replace").splitlines()
+    del raw
     return (lines, truncated, bytes_read)
+
+
+def tail_log_files_since(
+    primary_log: str,
+    since_bjt: dt.datetime,
+    max_bytes: int = 32 * 1024 * 1024,
+    chunk_size: int = 256 * 1024,
+    line_prefix: bytes | None = None,
+) -> tuple[list[str], bool, int]:
+    """
+    Reverse-tail `primary_log` and its rotated archives (.log-YYYYMMDD, .1, .gz)
+    newest-first until crossing `since_bjt` or exhausting `max_bytes`.
+    Supports raw-byte `line_prefix` pre-filtering prior to UTF-8 decoding.
+    Returns `(lines_in_chronological_order, truncated, total_bytes_read)`.
+    """
+    candidates = discover_log_files(primary_log)
+    if not candidates:
+        return ([], False, 0)
+
+    rev_candidates = list(reversed(candidates))
+    remaining_bytes = max(0, int(max_bytes))
+    total_bytes_read = 0
+    reached_before_since = False
+    truncated = False
+    per_file_lines: list[list[str]] = []
+
+    def _has_non_empty_remaining(start_idx: int) -> bool:
+        for rem_path in rev_candidates[start_idx:]:
+            try:
+                if os.path.isfile(rem_path) and os.path.getsize(rem_path) > 0:
+                    return True
+            except OSError:
+                continue
+        return False
+
+    for idx, path in enumerate(rev_candidates):
+        if remaining_bytes <= 0:
+            if not reached_before_since and _has_non_empty_remaining(idx):
+                truncated = True
+            break
+
+        try:
+            if not os.path.isfile(path):
+                continue
+            file_size = os.path.getsize(path)
+        except OSError:
+            continue
+        if file_size == 0:
+            continue
+
+        if not path.endswith(".gz"):
+            chunks: list[bytes] = []
+            pos = file_size
+            try:
+                with open(path, "rb") as fh:
+                    while pos > 0 and remaining_bytes > 0:
+                        read_len = min(chunk_size, pos, remaining_bytes)
+                        pos -= read_len
+                        fh.seek(pos)
+                        data = fh.read(read_len)
+                        if not data:
+                            break
+                        chunks.append(data)
+                        nbytes = len(data)
+                        total_bytes_read += nbytes
+                        remaining_bytes -= nbytes
+
+                        probe_start = 0 if pos == 0 else (data.find(b"\n") + 1)
+                        if probe_start > 0 or pos == 0:
+                            nl = data.find(b"\n", probe_start)
+                            sample_bytes = data[probe_start : nl if nl != -1 else len(data)]
+                            sample_line = sample_bytes.decode("utf-8", errors="replace")
+                            m = LOG_LINE_RE.match(sample_line)
+                            if m:
+                                ts = parse_nginx_timestamp(m.group("ts"))
+                                if ts is not None and ts < since_bjt:
+                                    reached_before_since = True
+                                    break
+            except OSError as exc:
+                print(f"[WARN] Failed reading log {path}: {exc}", file=sys.stderr)
+                chunks.clear()
+                continue
+
+            chunks.reverse()
+            raw = b"".join(chunks)
+            chunks.clear()
+            if pos > 0:
+                first_nl = raw.find(b"\n")
+                if first_nl != -1:
+                    raw = raw[first_nl + 1 :]
+                else:
+                    raw = b""
+
+            if line_prefix is not None:
+                file_lines = [
+                    ln.decode("utf-8", errors="replace")
+                    for ln in raw.splitlines()
+                    if ln.startswith(line_prefix)
+                ]
+            else:
+                file_lines = raw.decode("utf-8", errors="replace").splitlines()
+            del raw
+            per_file_lines.append(file_lines)
+
+            if reached_before_since:
+                break
+            if pos > 0 and remaining_bytes <= 0:
+                truncated = True
+                break
+        else:
+            file_lines = []
+            first_valid_ts: dt.datetime | None = None
+            exhausted_mid_file = False
+            try:
+                with gzip.open(path, "rb") as gz_fh:
+                    for raw_ln in gz_fh:
+                        if remaining_bytes <= 0:
+                            exhausted_mid_file = True
+                            break
+                        ln_len = len(raw_ln)
+                        if ln_len > remaining_bytes:
+                            total_bytes_read += remaining_bytes
+                            remaining_bytes = 0
+                            exhausted_mid_file = True
+                            break
+                        total_bytes_read += ln_len
+                        remaining_bytes -= ln_len
+
+                        if first_valid_ts is not None and line_prefix is not None and not raw_ln.startswith(line_prefix):
+                            continue
+
+                        line_str = raw_ln.decode("utf-8", errors="replace").rstrip("\r\n")
+                        m = LOG_LINE_RE.match(line_str)
+                        ts = parse_nginx_timestamp(m.group("ts")) if m else None
+                        if first_valid_ts is None and ts is not None:
+                            first_valid_ts = ts
+                            if line_prefix is not None and not raw_ln.startswith(line_prefix):
+                                continue
+
+                        if ts is not None and ts < since_bjt:
+                            continue
+                        if line_prefix is not None and not raw_ln.startswith(line_prefix):
+                            continue
+                        file_lines.append(line_str)
+            except (OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
+                print(f"[WARN] Skipping partial/corrupt gzip archive {path}: {exc}", file=sys.stderr)
+
+            per_file_lines.append(file_lines)
+            if exhausted_mid_file:
+                truncated = True
+                break
+            if first_valid_ts is not None and first_valid_ts < since_bjt:
+                reached_before_since = True
+                break
+
+    per_file_lines.reverse()
+    all_lines: list[str] = []
+    for fl in per_file_lines:
+        all_lines.extend(fl)
+    per_file_lines.clear()
+    return (all_lines, truncated, total_bytes_read)
 
 
 def iter_log_lines(log_files: Iterable[str]) -> Iterable[str]:
     for path in log_files:
-        if path.endswith(".gz"):
-            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
-                yield from fh
-        else:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                yield from fh
+        try:
+            if path.endswith(".gz"):
+                with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                    yield from fh
+            else:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    yield from fh
+        except (FileNotFoundError, OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
+            print(f"[WARN] Skipping unreadable/rotating log {path}: {exc}", file=sys.stderr)
 
 
 def create_empty_stats() -> dict[str, Any]:
@@ -1271,12 +1516,13 @@ def analyze_logs(
         if is_current and collect_cleaned_lines:
             bucket_stats["cleaned_human_lines"].append(entry.raw)
 
-        # Time bucket: hour for daily, date for weekly/monthly
-        tkey = (
-            entry.ts_bjt.strftime("%H:00")
-            if window.period == "daily"
-            else entry.ts_bjt.strftime("%Y-%m-%d")
-        )
+        # Time bucket: hour for 24h/daily, date for weekly/monthly
+        if window.period == "24h":
+            tkey = entry.ts_bjt.strftime("%m-%d %H:00")
+        elif window.period == "daily":
+            tkey = entry.ts_bjt.strftime("%H:00")
+        else:
+            tkey = entry.ts_bjt.strftime("%Y-%m-%d")
         bucket_stats["time_buckets_pv"][tkey] += 1
         bucket_stats["time_buckets_ips"][tkey].add(entry.ip)
 
@@ -1392,7 +1638,7 @@ def generate_goaccess_html(
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".log", delete=False) as tf:
         temp_log = tf.name
         for line in cleaned_lines:
-            tf.write(line + "\n")
+            tf.write(normalize_log_line_to_bjt(line) + "\n")
 
     base_no_ext, ext = os.path.splitext(output_html)
     tmp_html = f"{base_no_ext}.tmp.{os.getpid()}{ext or '.html'}"
@@ -1452,7 +1698,13 @@ def format_delta(current: int, previous: int) -> str:
 
 def build_time_series_rows(window: PeriodWindow, cur: dict[str, Any]) -> list[tuple[str, int, int]]:
     rows: list[tuple[str, int, int]] = []
-    if window.period == "daily":
+    if window.period == "24h":
+        cursor = window.start_bjt.replace(minute=0, second=0, microsecond=0)
+        while cursor < window.end_bjt:
+            key = cursor.strftime("%m-%d %H:00")
+            rows.append((key, cur["time_buckets_pv"].get(key, 0), len(cur["time_buckets_ips"].get(key, set()))))
+            cursor += dt.timedelta(hours=1)
+    elif window.period == "daily":
         for h in range(24):
             key = f"{h:02d}:00"
             rows.append((key, cur["time_buckets_pv"].get(key, 0), len(cur["time_buckets_ips"].get(key, set()))))
@@ -1560,10 +1812,14 @@ def render_email_html(
 
     # Trend rows
     ts_rows = build_time_series_rows(window, cur)
-    if window.period == "daily":
+    if window.period == "24h":
+        active_hours = [r for r in ts_rows if r[1] > 0]
+        trend_title = "过去 24 小时逐时分布（北京时间 UTC+8，仅列活跃时段）"
+        trend_data = active_hours if active_hours else [("过去 24 小时无人类页面访问", 0, 0)]
+    elif window.period == "daily":
         # Show only non-zero hours or compact 24h table if active
         active_hours = [r for r in ts_rows if r[1] > 0]
-        trend_title = "24 小时访问分布（北京时间 UTC+8，仅列活跃时段）"
+        trend_title = f"昨日全天 24 小时访问分布（{window.slug} UTC+8，仅列活跃时段）"
         trend_data = active_hours if active_hours else [("全天无人类页面访问", 0, 0)]
     else:
         trend_title = f"逐日访问趋势（{window.range_display}）"
@@ -1932,8 +2188,9 @@ def cleanup_old_reports(report_dir: str, retention_days: int) -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Nginx Traffic Pulse read-only traffic report & mailer.")
     p.add_argument("--config", help="Path to config.json (defaults to NTP_CONFIG or ./config.json).")
-    p.add_argument("--period", choices=("daily", "weekly", "monthly"), required=True)
+    p.add_argument("--period", choices=("daily", "24h", "weekly", "monthly"), required=True)
     p.add_argument("--ref-date", help="Reference date (YYYY-MM-DD in UTC+8) representing 'today'.")
+    p.add_argument("--as-of", help="Reference timestamp (ISO datetime in UTC+8 or with offset) for --period 24h.")
     p.add_argument("--site-name", help="Display name of the site override.")
     p.add_argument("--log", help="Primary Nginx access log path override.")
     p.add_argument("--geoip-db", help="Offline DB-IP/GeoLite2 City MMDB path override.")
@@ -1965,8 +2222,12 @@ def main(argv: list[str] | None = None) -> int:
     report_dir = args.report_dir or paths["report_dir"]
     retention_days = args.retention_days if args.retention_days is not None else int(cfg["email"]["retention_days"])
 
+    now_bjt = None
+    if args.as_of:
+        parsed_as_of = dt.datetime.fromisoformat(args.as_of)
+        now_bjt = parsed_as_of.replace(tzinfo=BJT) if parsed_as_of.tzinfo is None else parsed_as_of.astimezone(BJT)
     ref_date = dt.date.fromisoformat(args.ref_date) if args.ref_date else None
-    window = compute_period_window(args.period, ref_date)
+    window = compute_period_window(args.period, ref_date, now_bjt=now_bjt)
 
     log_files = discover_log_files(log_path)
     if not log_files:
