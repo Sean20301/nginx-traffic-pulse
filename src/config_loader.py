@@ -35,6 +35,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "geoip_asn_db": "/opt/nginx-traffic-pulse/data/dbip-asn-lite.mmdb",
         "geoip_fallback_db": "",
         "cache_db": "/var/lib/nginx-traffic-pulse/ip_intel_cache.db",
+        "trends_db": "/var/lib/nginx-traffic-pulse/daily_trends.db",
         "sentinel_state_file": "/var/log/nginx-traffic-pulse/sentinel_state.json",
         "smtp_file": "/etc/nginx-traffic-pulse/smtp.env",
     },
@@ -53,6 +54,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "threshold_5xx": 5,
         "stale_hours": 6.0,
         "cooldown_seconds": 7200,
+        "lead_alerts": True,
+        "lead_window_minutes": 30,
+        "lead_cooldown_seconds": 86400,
+        "lead_webhook": "",
     },
     "optional_wp": {
         "enabled": False,
@@ -61,9 +66,30 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "inquiry_post_type": "inquiry",
     },
     "sites": [
-        {"domain": "example.com", "label": "主站官网", "category": "官网"},
-        {"domain": "shop.example.com", "label": "在线商城", "category": "电商"},
-        {"domain": "blog.example.com", "label": "技术博客", "category": "内容"},
+        {
+            "domain": "example.com",
+            "label": "主站官网",
+            "category": "官网",
+            "lead_alerts": True,
+            "product_prefixes": ["/product/", "/products/", "/solutions/", "/cases/"],
+            "conversion_keywords": ["/contact", "/quote", "/inquiry", "/rfq", "/whatsapp", "/price"],
+        },
+        {
+            "domain": "shop.example.com",
+            "label": "在线商城",
+            "category": "电商",
+            "lead_alerts": True,
+            "product_prefixes": ["/product/", "/catalog/", "/item/", "/shop/"],
+            "conversion_keywords": ["/checkout", "/cart", "/quote", "/contact", "/inquiry"],
+        },
+        {
+            "domain": "blog.example.com",
+            "label": "技术博客",
+            "category": "内容",
+            "lead_alerts": False,
+            "product_prefixes": ["/posts/", "/articles/", "/guides/"],
+            "conversion_keywords": ["/contact", "/about"],
+        },
     ],
 }
 

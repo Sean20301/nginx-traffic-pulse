@@ -1052,14 +1052,38 @@ def discover_log_files(primary_log: str) -> list[str]:
     return archived
 
 
-def is_high_intent_path(clean_path: str) -> bool:
-    p = (clean_path or "/").lower()
-    return any(kw in p for kw in HIGH_INTENT_PATH_KEYWORDS)
+_LOCALE_PATH_PREFIX_RE = re.compile(r"^/[a-z]{2}(?:-[a-z]{2})?(?=/)")
 
 
-def is_product_content_path(clean_path: str) -> bool:
+def strip_locale_prefix(clean_path: str) -> str:
+    """Strip an optional leading 2-letter locale segment (e.g. /ru/product/ -> /product/)."""
     p = (clean_path or "/").lower()
-    return any(p.startswith(pref) and len(p) > len(pref) for pref in PRODUCT_CONTENT_PREFIXES)
+    stripped = _LOCALE_PATH_PREFIX_RE.sub("", p, count=1)
+    return stripped or "/"
+
+
+def is_high_intent_path(
+    clean_path: str,
+    keywords: tuple[str, ...] | list[str] | None = None,
+) -> bool:
+    p = (clean_path or "/").lower()
+    p_noloc = strip_locale_prefix(p)
+    kws = keywords if keywords else HIGH_INTENT_PATH_KEYWORDS
+    return any((kw in p) or (kw in p_noloc) for kw in kws)
+
+
+def is_product_content_path(
+    clean_path: str,
+    prefixes: tuple[str, ...] | list[str] | None = None,
+) -> bool:
+    p = (clean_path or "/").lower()
+    p_noloc = strip_locale_prefix(p)
+    prefs = prefixes if prefixes else PRODUCT_CONTENT_PREFIXES
+    for pref in prefs:
+        pl = pref.lower()
+        if (p.startswith(pl) and len(p) > len(pl)) or (p_noloc.startswith(pl) and len(p_noloc) > len(pl)):
+            return True
+    return False
 
 
 def get_mmdb_version_label(path: str | None) -> str:

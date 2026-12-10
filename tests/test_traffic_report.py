@@ -713,10 +713,10 @@ class TestTrafficReport(unittest.TestCase):
         changelog_txt = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
         readme_txt = (repo_root / "README.md").read_text(encoding="utf-8")
 
-        self.assertEqual(version_txt, "1.2.0")
-        self.assertEqual(src.__version__, "1.2.0")
-        self.assertIn("## [1.2.0]", changelog_txt)
-        self.assertIn("1.2.0", readme_txt)
+        self.assertEqual(version_txt, "1.3.0")
+        self.assertEqual(src.__version__, "1.3.0")
+        self.assertIn("## [1.3.0]", changelog_txt)
+        self.assertIn("1.3.0", readme_txt)
 
         forbidden_domains = [
             "automall" + "china",

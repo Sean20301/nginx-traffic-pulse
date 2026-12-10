@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![Zero Frontend JS](https://img.shields.io/badge/Frontend%20JS-0%20B-0F766E.svg)](#为什么选择-nginx-traffic-pulse)
-[![Version](https://img.shields.io/badge/Version-1.2.0-C8102E.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.3.0-C8102E.svg)](CHANGELOG.md)
 
 ---
 
@@ -28,9 +28,9 @@
 | 模块 | 文件 | 运行方式 | 核心能力 |
 | :--- | :--- | :--- | :--- |
 | **定时邮件报表引擎** | `src/traffic_report.py` | Cron（日/24h/周/月） | 真实人类 UV/PV、渠道来源（含 AI 助手引荐）、设备/国家/热门页、13 类官方搜索与 AI 爬虫健康度、伪造爬虫 UA 独立隔离统计、支持 `--period 24h` 滚动快报与混合 `+0000`/`+0800` GoAccess 时区归一化、SMTP 3 次指数退避重试 |
-| **多站中文门户生成器** | `src/multi_site_dashboard.py` | Cron（每 30 分钟） | 单遍扫描生成多站点近 24 小时 / 7 天 / 30 天中文 GoAccess 交互报表（兼容 `today.html` 重定向）、首页全站汇总、大日志站点提示、每站健康状态灯（正常 / 5xx 异常 / 日志停更）、7 天 AI 官方爬虫与 AI 引荐对比、离线 MMDB 版本展示 |
-| **实时访客与 IP 体检** | `src/live_monitor.py` | systemd 常驻（127.0.0.1） | 跨轮转归档（`.log` + `-YYYYMMDD` + `.gz`）倒序分块读取（最高 32 MB，杜绝轮转丢数与静默截断）、严格与 GoAccess 对齐的 `GET 200/304` 口径、🔥 高意向买家自动打分与筛选、访客当地时区/作息与 `Accept-Language` / `Sec-Fetch` 交叉核验、近 24h 字节前缀跨站 IP 关联查询、流式 `deque` 内存优化与扫描并发限流、桌面右侧固定操作列 + 手机端响应式卡片布局、微缓存 + gzip 压缩 |
-| **多站异常健康哨兵** | `src/health_sentinel.py` | Cron（每 15 分钟） | 100 ms 级全站跨轮转归档巡检，仅在真实非扫描 `5xx ≥ 5` 或日志超 6 小时停更时发邮件告警，内置 2 小时冷却防刷屏 |
+| **多站中文门户生成器** | `src/multi_site_dashboard.py` | Cron（每 30 分钟） | 单遍扫描生成多站点近 24 小时 / 7 天 / 30 天中文 GoAccess 交互报表（兼容 `today.html` 重定向）、每站独立产品/转化路径规则与多语种前缀剥离、**SQLite 长期每日趋势归档（`daily_trends.db`，首次自动回填 30 天）**、每站健康状态灯、7 天 AI 官方爬虫与 AI 引荐对比 |
+| **实时访客与 IP 体检** | `src/live_monitor.py` | systemd 常驻（127.0.0.1） | 跨轮转归档倒序分块读取（最高 32 MB）、**全窗口无盲区高意向买家扫描**、**服务端分页/排序/多维筛选（国家/语言/排除中文/渠道/关键字/隐藏伪装）**、**一键全窗口 CSV 导出（UTF-8 BOM + 防公式注入）**、**📈 长期趋势零依赖内联 SVG 视图（30/90/365 天）**、访客当地时区与 `Accept-Language`/`Sec-Fetch` 核验、近 24h 跨站 IP 关联、1280px 紧凑 7 列表格 + 手机端响应式卡片 |
+| **多站健康与商机哨兵** | `src/health_sentinel.py` | Cron（每 15 分钟） | 100 ms 级单遍全站巡检：真实非扫描 `5xx ≥ 5` 或日志超 6 小时停更告警（2 小时冷却）+ **高意向海外买家实时提醒**（排除机房/代理/脚本及中文浏览器，同 IP 24h 去重，支持 SMTP 邮件与可选 SSRF 安全 HTTPS Webhook） |
 | **离线库月度更新器** | `scripts/update_mmdb.sh` | Cron（每月 3 日） | 自动下载 DB-IP City & ASN Lite，经 `maxminddb` 校验通过后原子替换并平滑重启实时服务 |
 
 ---
@@ -123,7 +123,9 @@ sudo NTP_CONFIG=/etc/nginx-traffic-pulse/config.json \
 | :--- | :--- | :--- |
 | `GET /live/` | `?site=<domain>&win=30m` | 实时监控单页中文界面（支持 `win=5m/30m/2h/24h`，`win=today` 自动兼容映射为 `24h`，自动 gzip 压缩） |
 | `GET /live/api/health` | 无 | 健康检查，返回 `{"ok": true, "sites": N, "cache_version": M}` |
-| `GET /live/api/live` | `site`、`window`（`5m`/`30m`/`2h`/`24h`，`today` 自动兼容别名）、`category`（`all`/`human`/`high_intent`/`official_bot`/`other_bot`/`scanner`） | 返回当前窗口分流汇总、会话列表（含高意向评分与访问轨迹）、最新原始流水、`max_tail_mb` 与是否截断标志 |
+| `GET /live/api/live` | `site`、`window`（`5m`/`30m`/`2h`/`24h`）、`category`、`page`、`page_size`（`50`/`100`/`200`）、`sort`（`recent`/`pv`/`intent`）、`country`、`lang`（支持 `exclude_zh`/`missing`）、`channel`、`q`、`hide_disguised=1` | 全窗口扫描并返回分流汇总、动态 `facets`、服务端分页 `pagination`、当前页会话列表与最新原始流水 |
+| `GET /live/api/export.csv` | 复用 `/live/api/live` 全部筛选与排序参数 | 一键导出当前窗口全部命中访客（最多 20,000 行），UTF-8 BOM 编码且自动防御 CSV 公式注入 |
+| `GET /live/api/trends` | `site`（指定站点域名或 `all`）、`days`（`7`–`365`，默认 `90`） | 严格只读查询 `daily_trends.db` 返回每日真人 UV/PV、高意向买家 IP、AI 引荐、爬虫与 5xx 长期趋势 |
 | `GET /live/api/ip-check` | `ip`、`force`（`0`/`1`） | 混合 IP 深度体检（`force=1` 内置同 IP 60s 冷却 + 全局 20 次/分钟限流） |
 | `GET /live/api/ip-cross-site` | `ip` | 只读查询该 IP 过去 24 小时（跨轮转归档）在全部已配置站点中的命中分布，返回 `window`、`window_label` 与 `truncated_sites` |
 

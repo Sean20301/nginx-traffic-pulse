@@ -21,7 +21,9 @@ import datetime as dt
 import html
 import json
 import os
+import pathlib
 import re
+import sqlite3
 import sys
 from collections import Counter, defaultdict
 from typing import Any
@@ -43,12 +45,242 @@ else:
 DEFAULT_OUTPUT_DIR = "/var/www/analytics.example.com"
 DEFAULT_LOG_DIR = "/var/log/nginx"
 DEFAULT_LOCK_FILE = "/tmp/ntp-multisite-dashboard.lock"
+DEFAULT_TRENDS_DB = "/var/lib/nginx-traffic-pulse/daily_trends.db"
 
-DEFAULT_SITES: list[dict[str, str]] = [
-    {"domain": "example.com", "label": "主站官网", "category": "官网"},
-    {"domain": "shop.example.com", "label": "在线商城", "category": "电商"},
-    {"domain": "blog.example.com", "label": "技术博客", "category": "内容"},
+DEFAULT_SITES: list[dict[str, Any]] = [
+    {
+        "domain": "example.com",
+        "label": "主站官网",
+        "category": "官网",
+        "lead_alerts": True,
+        "product_prefixes": ("/product/", "/products/", "/solutions/", "/cases/"),
+        "conversion_keywords": ("/contact", "/quote", "/inquiry", "/rfq", "/whatsapp", "/price"),
+    },
+    {
+        "domain": "shop.example.com",
+        "label": "在线商城",
+        "category": "电商",
+        "lead_alerts": True,
+        "product_prefixes": ("/product/", "/catalog/", "/item/", "/shop/"),
+        "conversion_keywords": ("/checkout", "/cart", "/quote", "/contact", "/inquiry"),
+    },
+    {
+        "domain": "blog.example.com",
+        "label": "技术博客",
+        "category": "内容",
+        "lead_alerts": False,
+        "product_prefixes": ("/posts/", "/articles/", "/guides/"),
+        "conversion_keywords": ("/contact", "/about"),
+    },
 ]
+
+DEFAULT_LEAD_ALERT_SITES: tuple[str, ...] = tuple(
+    s["domain"] for s in DEFAULT_SITES if s.get("lead_alerts")
+)
+
+
+def get_site_rules(
+    domain: str,
+    sites: list[dict[str, Any]] | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return (product_prefixes, conversion_keywords) for a site, falling back to global defaults."""
+    dom_lc = (domain or "").lower().strip()
+    for s in (sites if sites is not None else DEFAULT_SITES):
+        if str(s.get("domain", "")).lower().strip() == dom_lc:
+            pp = s.get("product_prefixes")
+            ck = s.get("conversion_keywords")
+            return (
+                tuple(pp) if pp else rep.PRODUCT_CONTENT_PREFIXES,
+                tuple(ck) if ck else rep.HIGH_INTENT_PATH_KEYWORDS,
+            )
+    return (rep.PRODUCT_CONTENT_PREFIXES, rep.HIGH_INTENT_PATH_KEYWORDS)
+
+
+def init_trends_db(db_path: str) -> None:
+    """Create daily_site_stats SQLite archive using DELETE journal mode for safe cross-user RO reads."""
+    if not db_path:
+        return
+    os.makedirs(os.path.dirname(db_path) or "/tmp", exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS daily_site_stats (
+                stat_date TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                human_uv INTEGER NOT NULL DEFAULT 0,
+                human_pv INTEGER NOT NULL DEFAULT 0,
+                high_intent_ips INTEGER NOT NULL DEFAULT 0,
+                official_bots INTEGER NOT NULL DEFAULT 0,
+                ai_crawlers INTEGER NOT NULL DEFAULT 0,
+                ai_referrals INTEGER NOT NULL DEFAULT 0,
+                scanners INTEGER NOT NULL DEFAULT 0,
+                real_5xx INTEGER NOT NULL DEFAULT 0,
+                top_countries_json TEXT NOT NULL DEFAULT '[]',
+                top_langs_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (stat_date, domain)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_stats_domain_date ON daily_site_stats(domain, stat_date)")
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        os.chmod(db_path, 0o644)
+    except OSError:
+        pass
+
+
+def upsert_daily_site_stats(db_path: str, records: list[dict[str, Any]]) -> int:
+    """Idempotently persist daily per-site summary rows into the long-term trends SQLite archive."""
+    if not db_path or not records:
+        return 0
+    init_trends_db(db_path)
+    now_str = dt.datetime.now(rep.BJT).strftime("%Y-%m-%d %H:%M:%S UTC+8")
+    conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        rows = [
+            (
+                str(r["stat_date"]),
+                str(r["domain"]),
+                int(r.get("human_uv", 0)),
+                int(r.get("human_pv", 0)),
+                int(r.get("high_intent_ips", 0)),
+                int(r.get("official_bots", 0)),
+                int(r.get("ai_crawlers", 0)),
+                int(r.get("ai_referrals", 0)),
+                int(r.get("scanners", 0)),
+                int(r.get("real_5xx", 0)),
+                json.dumps(r.get("top_countries") or [], ensure_ascii=False),
+                json.dumps(r.get("top_langs") or [], ensure_ascii=False),
+                now_str,
+            )
+            for r in records
+        ]
+        conn.executemany(
+            """
+            INSERT INTO daily_site_stats (
+                stat_date, domain, human_uv, human_pv, high_intent_ips,
+                official_bots, ai_crawlers, ai_referrals, scanners, real_5xx,
+                top_countries_json, top_langs_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(stat_date, domain) DO UPDATE SET
+                human_uv=excluded.human_uv,
+                human_pv=excluded.human_pv,
+                high_intent_ips=excluded.high_intent_ips,
+                official_bots=excluded.official_bots,
+                ai_crawlers=excluded.ai_crawlers,
+                ai_referrals=excluded.ai_referrals,
+                scanners=excluded.scanners,
+                real_5xx=excluded.real_5xx,
+                top_countries_json=excluded.top_countries_json,
+                top_langs_json=excluded.top_langs_json,
+                updated_at=excluded.updated_at
+            """,
+            rows,
+        )
+        conn.commit()
+        return len(rows)
+    finally:
+        conn.close()
+
+
+def query_daily_site_stats(
+    db_path: str,
+    domain: str = "all",
+    days: int = 90,
+    ref_date_bjt: dt.date | None = None,
+) -> list[dict[str, Any]]:
+    """Read daily trend rows in strict read-only URI mode (safe for non-root live_monitor)."""
+    if not db_path or not os.path.isfile(db_path):
+        return []
+    days_clamped = max(1, min(int(days or 90), 730))
+    end_d = ref_date_bjt or dt.datetime.now(rep.BJT).date()
+    start_d = (end_d - dt.timedelta(days=days_clamped - 1)).strftime("%Y-%m-%d")
+
+    uri = pathlib.Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error:
+        return []
+    try:
+        if domain == "all":
+            cur = conn.execute(
+                """
+                SELECT stat_date,
+                       SUM(human_uv), SUM(human_pv), SUM(high_intent_ips),
+                       SUM(official_bots), SUM(ai_crawlers), SUM(ai_referrals),
+                       SUM(scanners), SUM(real_5xx)
+                FROM daily_site_stats
+                WHERE stat_date >= ?
+                GROUP BY stat_date
+                ORDER BY stat_date ASC
+                """,
+                (start_d,),
+            )
+            return [
+                {
+                    "date": r[0],
+                    "human_uv": int(r[1] or 0),
+                    "human_pv": int(r[2] or 0),
+                    "high_intent_ips": int(r[3] or 0),
+                    "official_bots": int(r[4] or 0),
+                    "ai_crawlers": int(r[5] or 0),
+                    "ai_referrals": int(r[6] or 0),
+                    "scanners": int(r[7] or 0),
+                    "real_5xx": int(r[8] or 0),
+                    "top_countries": [],
+                    "top_langs": [],
+                }
+                for r in cur.fetchall()
+            ]
+        cur = conn.execute(
+            """
+            SELECT stat_date, human_uv, human_pv, high_intent_ips,
+                   official_bots, ai_crawlers, ai_referrals, scanners, real_5xx,
+                   top_countries_json, top_langs_json
+            FROM daily_site_stats
+            WHERE domain = ? AND stat_date >= ?
+            ORDER BY stat_date ASC
+            """,
+            (domain, start_d),
+        )
+        out: list[dict[str, Any]] = []
+        for r in cur.fetchall():
+            try:
+                tc = json.loads(r[9]) if r[9] else []
+            except json.JSONDecodeError:
+                tc = []
+            try:
+                tl = json.loads(r[10]) if r[10] else []
+            except json.JSONDecodeError:
+                tl = []
+            out.append(
+                {
+                    "date": r[0],
+                    "human_uv": int(r[1] or 0),
+                    "human_pv": int(r[2] or 0),
+                    "high_intent_ips": int(r[3] or 0),
+                    "official_bots": int(r[4] or 0),
+                    "ai_crawlers": int(r[5] or 0),
+                    "ai_referrals": int(r[6] or 0),
+                    "scanners": int(r[7] or 0),
+                    "real_5xx": int(r[8] or 0),
+                    "top_countries": tc,
+                    "top_langs": tl,
+                }
+            )
+        return out
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
 
 RANGE_DEFS = [
     ("24h", "近 24 小时"),
@@ -137,18 +369,44 @@ def analyze_site_single_pass(
     now_bjt: dt.datetime,
     internal_ips: set[str],
     geo: rep.GeoLookup,
+    sites: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Single-pass read-only scan extracting 24h / 7d / 30d + health buckets for a site."""
+    """Single-pass read-only scan extracting 24h / 7d / 30d + daily trend archive + 24h health."""
     today_start = dt.datetime(now_bjt.year, now_bjt.month, now_bjt.day, 0, 0, 0, tzinfo=rep.BJT)
     d7_start = today_start - dt.timedelta(days=6)
     d30_start = today_start - dt.timedelta(days=29)
     h24_start = now_bjt - dt.timedelta(hours=24)
+
+    product_prefixes, conversion_keywords = get_site_rules(domain, sites)
 
     buckets = {
         "24h": create_range_bucket(),
         "7d": create_range_bucket(),
         "30d": create_range_bucket(),
     }
+    daily_raw: dict[str, dict[str, Any]] = {}
+
+    def _get_day_rec(day_str: str) -> dict[str, Any]:
+        rec = daily_raw.get(day_str)
+        if rec is None:
+            rec = {
+                "ips": set(),
+                "pv": 0,
+                "ip_conv": set(),
+                "ip_products": defaultdict(set),
+                "ip_paths": defaultdict(set),
+                "ip_search_ai": set(),
+                "langs": defaultdict(set),
+                "scanners": 0,
+                "scanner_ips": set(),
+                "real_5xx": 0,
+                "ai_referrals": 0,
+                "_pending_crawlers": [],
+                "_crawler_ip_families": defaultdict(set),
+            }
+            daily_raw[day_str] = rec
+        return rec
+
     h24_real_5xx = 0
     h24_scanners = 0
 
@@ -180,6 +438,9 @@ def analyze_site_single_pass(
         if entry.ip in internal_ips:
             continue
 
+        day_key = entry.ts_bjt.strftime("%Y-%m-%d")
+        drec = _get_day_rec(day_key)
+
         in_24h = entry.ts_bjt >= h24_start
         target_keys = ["30d"]
         if entry.ts_bjt >= d7_start:
@@ -193,14 +454,18 @@ def analyze_site_single_pass(
             for k in target_keys:
                 buckets[k]["scanner_hits"] += 1
                 buckets[k]["scanner_ips"].add(entry.ip)
+            drec["scanners"] += 1
+            drec["scanner_ips"].add(entry.ip)
             if in_24h:
                 h24_scanners += 1
             continue
 
-        if in_24h and 500 <= entry.status <= 599:
-            h24_real_5xx += 1
-            for k in target_keys:
-                buckets[k]["real_5xx"] += 1
+        if 500 <= entry.status <= 599:
+            drec["real_5xx"] += 1
+            if in_24h:
+                h24_real_5xx += 1
+                for k in target_keys:
+                    buckets[k]["real_5xx"] += 1
 
         crawler = rep.match_official_crawler(ua_lower)
         if crawler is not None:
@@ -208,12 +473,18 @@ def analyze_site_single_pass(
             for k in target_keys:
                 buckets[k]["_pending_crawlers"].append((entry.ip, crawler))
                 buckets[k]["_crawler_ip_families"][entry.ip].add(fam)
+            drec["_pending_crawlers"].append((entry.ip, crawler))
+            drec["_crawler_ip_families"][entry.ip].add(fam)
             continue
 
         if rep.is_generic_bot(entry.ua, ua_lower):
             for k in target_keys:
                 buckets[k]["bot_hits"] += 1
             continue
+
+        is_spec_dl = bool(rep.SPEC_SHEET_RE.match(entry.clean_path) and entry.method == "GET" and entry.status == 200)
+        if is_spec_dl:
+            drec["ip_conv"].add(entry.ip)
 
         path_lc = entry.clean_path.lower()
         if any(path_lc.startswith(pref) for pref in rep.ADMIN_SYSTEM_PREFIXES):
@@ -225,6 +496,18 @@ def analyze_site_single_pass(
 
         device, _os_name = rep.classify_device_and_os(entry.ua)
         ref_info = rep.classify_referer(entry.referer, site_hosts=site_hosts)
+
+        drec["pv"] += 1
+        drec["ips"].add(entry.ip)
+        drec["ip_paths"][entry.ip].add(entry.clean_path)
+        if rep.is_product_content_path(entry.clean_path, prefixes=product_prefixes):
+            drec["ip_products"][entry.ip].add(entry.clean_path)
+        if rep.is_high_intent_path(entry.clean_path, keywords=conversion_keywords):
+            drec["ip_conv"].add(entry.ip)
+        if entry.accept_lang:
+            linfo = rep.parse_accept_language(entry.accept_lang)
+            if linfo["present"] and linfo["primary"]:
+                drec["langs"][linfo["primary"]].add(entry.ip)
 
         for k in target_keys:
             b = buckets[k]
@@ -245,9 +528,79 @@ def analyze_site_single_pass(
                 if ch == "AI Search & Assistants":
                     b["ai_referral_hits"] += 1
 
+        if ref_info is not None:
+            ch = ref_info[0]
+            if ch == "AI Search & Assistants":
+                drec["ai_referrals"] += 1
+            if ch in ("Organic Search", "AI Search & Assistants"):
+                drec["ip_search_ai"].add(entry.ip)
+
     for b in buckets.values():
         _finalize_bucket_crawlers(b)
     buckets["today"] = buckets["24h"]
+
+    daily_records: list[dict[str, Any]] = []
+    for day_str in sorted(daily_raw.keys()):
+        drec = daily_raw[day_str]
+        spoofed = set(drec["scanner_ips"])
+        for ip, fams in drec["_crawler_ip_families"].items():
+            if len(fams) >= 2:
+                spoofed.add(ip)
+        official_bots = 0
+        ai_crawlers = 0
+        scanners = drec["scanners"]
+        for ip, crawler in drec["_pending_crawlers"]:
+            if ip in spoofed:
+                scanners += 1
+            else:
+                official_bots += 1
+                if crawler in rep.OFFICIAL_AI_CRAWLERS:
+                    ai_crawlers += 1
+
+        hi_ips = 0
+        day_country_ips: dict[str, set[str]] = defaultdict(set)
+        for ip in drec["ips"]:
+            country, _city = geo.lookup(ip)
+            day_country_ips[country].add(ip)
+            score = 0
+            if ip in drec["ip_conv"]:
+                score += 3
+            nprod = len(drec["ip_products"].get(ip, set()))
+            if nprod >= 2:
+                score += 2
+            elif nprod == 1:
+                score += 1
+            if len(drec["ip_paths"].get(ip, set())) >= 3:
+                score += 1
+            if ip in drec["ip_search_ai"]:
+                score += 1
+            if score >= 3:
+                hi_ips += 1
+
+        day_top_c = sorted(
+            [[c, len(ips)] for c, ips in day_country_ips.items()],
+            key=lambda x: (-x[1], x[0]),
+        )[:5]
+        day_top_l = sorted(
+            [[lg, len(ips)] for lg, ips in drec["langs"].items()],
+            key=lambda x: (-x[1], x[0]),
+        )[:5]
+        daily_records.append(
+            {
+                "stat_date": day_str,
+                "domain": domain,
+                "human_uv": len(drec["ips"]),
+                "human_pv": drec["pv"],
+                "high_intent_ips": hi_ips,
+                "official_bots": official_bots,
+                "ai_crawlers": ai_crawlers,
+                "ai_referrals": drec["ai_referrals"],
+                "scanners": scanners,
+                "real_5xx": drec["real_5xx"],
+                "top_countries": day_top_c,
+                "top_langs": day_top_l,
+            }
+        )
 
     health_level, health_label = evaluate_site_health(
         log_mtime, now_bjt.timestamp(), h24_real_5xx, h24_scanners
@@ -272,6 +625,7 @@ def analyze_site_single_pass(
         "log_size_human": format_size(total_size),
         "large_log_warning": large_log_warning,
         "buckets": buckets,
+        "daily_records": daily_records,
         "top_countries": top_countries,
         "top_sources": top_sources,
         "health_level": health_level,
@@ -655,6 +1009,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-dir", help="Nginx access log directory override.")
     p.add_argument("--geoip-db", help="Offline DB-IP City MMDB path override.")
     p.add_argument("--asn-db", help="Offline DB-IP ASN MMDB path override.")
+    p.add_argument("--trends-db", help="SQLite long-term daily trends DB path override (pass empty string to disable).")
     p.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
     p.add_argument("--sites", help="Comma-separated domains override.")
     p.add_argument("--json-summary", action="store_true")
@@ -670,6 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
     log_dir = args.log_dir or paths["log_dir"]
     geoip_db = args.geoip_db or paths["geoip_city_db"]
     asn_db = args.asn_db or paths["geoip_asn_db"]
+    trends_db = args.trends_db if args.trends_db is not None else paths.get("trends_db", DEFAULT_TRENDS_DB)
     portal_domain = cfg.get("portal_domain", "analytics.example.com")
     portal_title = cfg.get("portal_title", "多站点中文流量统计中心")
     configured_sites = cfg.get("sites") or DEFAULT_SITES
@@ -703,6 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
 
         geo = rep.GeoLookup(geoip_db)
         summaries: list[dict[str, Any]] = []
+        all_daily_records: list[dict[str, Any]] = []
 
         try:
             for site in sites_cfg:
@@ -715,7 +1072,8 @@ def main(argv: list[str] | None = None) -> int:
                 if not os.path.isfile(log_path):
                     continue
 
-                res = analyze_site_single_pass(domain, log_path, now_bjt, internal_ips, geo)
+                res = analyze_site_single_pass(domain, log_path, now_bjt, internal_ips, geo, sites=sites_cfg)
+                all_daily_records.extend(res.get("daily_records") or [])
                 buckets = res["buckets"]
 
                 for rk, rlabel in RANGE_DEFS:
@@ -784,6 +1142,13 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             geo.close()
 
+        trends_rows_saved = 0
+        if trends_db and all_daily_records:
+            try:
+                trends_rows_saved = upsert_daily_site_stats(trends_db, all_daily_records)
+            except Exception as exc:
+                print(f"[WARN] Failed updating trends DB {trends_db}: {exc}", file=sys.stderr)
+
         # Sort overview cards by 7-day UV descending
         summaries.sort(key=lambda s: (-s["d7_uv"], -s["d30_uv"], s["domain"]))
 
@@ -806,6 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
         output_meta = {
             "updated": updated_str,
             "sites_built": len(summaries),
+            "trends_rows_saved": trends_rows_saved,
             "mmdb_info": mmdb_info,
             "output_dir": output_dir,
             "sites": [

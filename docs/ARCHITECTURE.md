@@ -62,3 +62,14 @@
 3. **IP 地域 × 浏览器语言 × `Sec-Fetch` 交叉判定（`evaluate_locale_consistency`）**：
    - 使用 BCP-47 权重解析器（`parse_accept_language`）按 `q` 值提取最高优先级主语言；
    - 自动豁免全球外贸商务通用英语（`en-*`）与多语种国家，精准标注「地域语言一致」、「跨境语言错配（如非华语区 IP + `zh-CN`）」、「缺语言头·疑似脚本」以及「现代 Chrome/Edge/Firefox 缺失 `Sec-Fetch` 伪装脚本」，并联动高意向买家评分。
+
+## 5. 全窗口分析、跨用户只读 SQLite 长期归档与商机实时提醒（v1.3.0+）
+
+1. **全窗口高意向扫描与服务端分页/筛选/导出（`src/live_monitor.py`）**：
+   - 取消早期 150 会话硬截断，对整个 `24h` 窗口内全部会话完成意图打分、动态 `facets` 统计与多维过滤后，再按 `page`/`page_size` 切片输出，避免高流量站点漏掉较早到访的高意向买家；
+   - `GET /live/api/export.csv` 复用全套筛选排序条件导出 UTF-8 BOM CSV，并对以 `=`/`+`/`-`/`@`/`\t`/`\r` 开头的单元格执行防公式注入转义。
+2. **跨用户只读 SQLite 长期趋势归档（`daily_trends.db`）**：
+   - `multi_site_dashboard.py`（root cron）在既有 30 天单遍扫描中顺带按日聚合各站指标并幂等写入独立文件 `daily_trends.db`（`PRAGMA journal_mode=DELETE`、`0644`），首次运行即自动回填过去 30 天；
+   - `live_monitor.py`（非 root 沙箱用户）通过 `file:///.../daily_trends.db?mode=ro` 严格只读 URI 查询 `/live/api/trends`，彻底规避跨用户 WAL/SHM 锁冲突。
+3. **高意向海外买家实时提醒（`src/health_sentinel.py`）**：
+   - 与 15 分钟健康检查共用单遍日志尾读（零重复 I/O），严格只读访问 `ip_intel_cache.db`（`?mode=ro`）+ 离线 MMDB，仅对满足「非机房/VPN/代理/Tor + 浏览器请求头真实 + 非 CN/非中文浏览器 + 触达询价页或深度浏览 ≥3 产品页」的高置信度海外买家触发邮件或 SSRF 安全 HTTPS Webhook 提醒，同 `(site, IP)` 24 小时去重冷却。

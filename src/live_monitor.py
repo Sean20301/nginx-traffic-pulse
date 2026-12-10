@@ -27,12 +27,15 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import csv
 import datetime as dt
 import gzip
 import html
+import io
 import ipaddress
 import json
 import os
+import re
 import socket
 import sqlite3
 import sys
@@ -67,6 +70,11 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18790
 DEFAULT_ASN_DB = "/opt/nginx-traffic-pulse/data/dbip-asn-lite.mmdb"
 DEFAULT_CACHE_DB = "/var/lib/nginx-traffic-pulse/ip_intel_cache.db"
+DEFAULT_TRENDS_DB = msd.DEFAULT_TRENDS_DB
+DEFAULT_PAGE_SIZE = 50
+ALLOWED_PAGE_SIZES = (50, 100, 200)
+MAX_CSV_EXPORT_ROWS = 20000
+LIVE_MICRO_CACHE_MAX_ENTRIES = 64
 CACHE_TTL_SECONDS = 7 * 86400
 PRUNE_INTERVAL_SECONDS = 6 * 3600
 MEM_CACHE_MAX_SIZE = 4096
@@ -1153,9 +1161,9 @@ class IpIntelService:
         out: dict[str, dict[str, Any]] = {}
         for ip in unique_ips:
             if ip in raw_hits:
-                out[ip] = self._decorate(raw_hits[ip])
+                out[ip] = self._decorate(raw_hits[ip], include_local_time=False)
             else:
-                out[ip] = self._decorate(self.offline.lookup(ip))
+                out[ip] = self._decorate(self.offline.lookup(ip), include_local_time=False)
         return out
 
     def schedule_background_check(self, ips: list[str], max_new: int = 8) -> None:
@@ -1337,7 +1345,7 @@ class IpIntelService:
         return self._decorate(data)
 
     @staticmethod
-    def _decorate(raw: dict[str, Any]) -> dict[str, Any]:
+    def _decorate(raw: dict[str, Any], include_local_time: bool = True) -> dict[str, Any]:
         out = dict(raw)
         b_code, b_label = evaluate_broadcast_status(out.get("country_code", ""), out.get("rdap_country", ""))
         c_level, c_label = evaluate_cleanliness(out)
@@ -1365,15 +1373,105 @@ class IpIntelService:
         if not tz_name:
             tz_name = SINGLE_TZ_BY_COUNTRY.get(str(out.get("country_code") or "").upper(), "")
             out["timezone"] = tz_name
-        out["current_local_time"] = format_visitor_local_time(
-            time.time(),
-            tz_name,
-            out.get("tz_offset_sec") if isinstance(out.get("tz_offset_sec"), int) else None,
-        )
+        if include_local_time:
+            out["current_local_time"] = format_visitor_local_time(
+                time.time(),
+                tz_name,
+                out.get("tz_offset_sec") if isinstance(out.get("tz_offset_sec"), int) else None,
+            )
         return out
 
 
-def query_live_data(
+def _csv_safe_cell(val: Any) -> str:
+    """Neutralize spreadsheet formula injection (CSV/Excel DDE) while keeping plain text intact."""
+    s = "" if val is None else str(val)
+    if not s or s == "-":
+        return s
+    if s[0] in ("=", "+", "@", "\t", "\r") or (s[0] == "-" and len(s) > 1):
+        return "'" + s
+    return s
+
+
+def export_sessions_csv(live_payload: dict[str, Any]) -> bytes:
+    """Serialize all filtered sessions from query_live_data(return_all_sessions=True) to UTF-8 BOM CSV."""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "最近活跃(UTC+8)",
+            "访客当地时间",
+            "时区",
+            "IP",
+            "访客类型",
+            "高意向",
+            "意向分",
+            "意向原因",
+            "伪装/风险告警",
+            "访问次数(PV)",
+            "独立页面数",
+            "国家/地区",
+            "国家代码",
+            "城市",
+            "ASN/运营商",
+            "IP类型",
+            "干净度",
+            "原生/广播",
+            "浏览器语言",
+            "地域语言校验",
+            "设备",
+            "系统",
+            "浏览器",
+            "来源渠道",
+            "主要来源",
+            "最近访问路径",
+            "最近状态码",
+        ]
+    )
+    for s in live_payload.get("sessions") or []:
+        intel = s.get("intel") or {}
+        lt = s.get("local_time") or {}
+        lang = s.get("lang") or {}
+        lc = s.get("locale_check") or {}
+        local_str = ""
+        if lt.get("local_time"):
+            local_str = f"{lt.get('period_label', '')} {lt.get('local_time', '')} ({lt.get('utc_offset', '')})".strip()
+        org_str = " ".join(p for p in (intel.get("asn") or "", intel.get("org") or intel.get("isp") or "") if p)
+        lang_str = lang.get("label") or lang.get("primary") or ("缺失" if (lang.get("captured") and not lang.get("present")) else "-")
+        channels_str = ", ".join(s.get("channels") or []) or "Direct"
+        row = [
+            s.get("last_time") or "",
+            local_str or "-",
+            lt.get("timezone") or intel.get("timezone") or "-",
+            s.get("ip") or "",
+            s.get("category_detail") or s.get("category") or "",
+            "是" if s.get("high_intent") else "否",
+            s.get("intent_score", 0),
+            " / ".join(s.get("intent_reasons") or []),
+            " / ".join(s.get("disguised_reasons") or []),
+            s.get("hits", 0),
+            s.get("unique_path_count", 0),
+            intel.get("country") or "Unknown",
+            intel.get("country_code") or "",
+            intel.get("city") or "-",
+            org_str or "-",
+            intel.get("ip_type") or "-",
+            intel.get("clean_label") or "-",
+            intel.get("broadcast_label") or "-",
+            lang_str,
+            lc.get("label") or "-",
+            s.get("device") or "-",
+            s.get("os") or "-",
+            s.get("browser") or "-",
+            channels_str,
+            s.get("source") or "-",
+            s.get("latest_path") or "/",
+            s.get("latest_status", 200),
+        ]
+        writer.writerow([_csv_safe_cell(cell) for cell in row])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+def build_live_snapshot(
     domain: str,
     window_key: str,
     category_filter: str,
@@ -1382,17 +1480,19 @@ def query_live_data(
     auto_deep_check: bool = True,
     internal_ips: set[str] | None = None,
     now_bjt: dt.datetime | None = None,
+    *,
+    sites: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build real-time visitor sessions and raw hit stream for a site."""
-    if window_key == "today":
-        window_key = "24h"
+    """Scan logs once and build an immutable full-window scored snapshot for fast slicing/pagination/CSV."""
     if now_bjt is None:
         now_bjt = dt.datetime.now(rep.BJT)
     elif now_bjt.tzinfo is None:
         now_bjt = now_bjt.replace(tzinfo=rep.BJT)
     else:
         now_bjt = now_bjt.astimezone(rep.BJT)
-    now_date = now_bjt.date()
+
+    if window_key == "today":
+        window_key = "24h"
     if window_key == "5m":
         since = now_bjt - dt.timedelta(minutes=5)
         window_label = "最近 5 分钟"
@@ -1407,13 +1507,21 @@ def query_live_data(
         since = now_bjt - dt.timedelta(hours=24)
         window_label = "过去 24 小时"
 
-    log_path = os.path.join(log_dir, f"{domain}.log")
-    lines, truncated, bytes_read = rep.tail_log_files_since(log_path, since, max_bytes=MAX_TAIL_READ_BYTES)
-    site_hosts = msd.build_site_hosts(domain)
-    internal_ips_set = internal_ips if internal_ips is not None else set(rep.DEFAULT_INTERNAL_IPS)
+    prod_prefixes, conv_keywords = msd.get_site_rules(domain, sites=sites)
 
-    # First pass: parse entries within window into compact tuples and identify scanner/spoofed IPs
-    parsed_items: list[tuple[str, float, dt.date, str, str, str, int, str, str, str, str, str, str, str]] = []
+    log_path = os.path.join(log_dir, f"{domain}.log")
+    with _LOG_SCAN_SEM:
+        lines, truncated, bytes_read = rep.tail_log_files_since(
+            log_path, since, max_bytes=MAX_TAIL_READ_BYTES
+        )
+    site_hosts = msd.build_site_hosts(domain)
+    internal_ips = internal_ips if internal_ips is not None else set(rep.DEFAULT_INTERNAL_IPS)
+    now_date = now_bjt.date()
+
+    # First pass: parse entries within window into compact tuples and identify scanner/spoofed-UA crawler IPs
+    parsed_items: list[
+        tuple[str, float, dt.date, str, str, str, int, str, str, str, str, str, str, str]
+    ] = []
     scanner_ips_in_window: set[str] = set()
     crawler_families_by_ip: dict[str, set[str]] = defaultdict(set)
 
@@ -1421,7 +1529,7 @@ def query_live_data(
         entry = rep.parse_log_line(raw_line)
         if entry is None or entry.ts_bjt < since:
             continue
-        cat, detail_label = classify_live_entry(entry, internal_ips_set)
+        cat, detail_label = classify_live_entry(entry, internal_ips)
         if cat in ("internal", "skip"):
             continue
         if cat == "scanner":
@@ -1439,7 +1547,7 @@ def query_live_data(
                 entry.clean_path,
                 entry.status,
                 entry.referer,
-                entry.ua,
+                entry.ua[:220],
                 entry.accept_lang,
                 entry.sec_fetch_site,
                 entry.sec_fetch_mode,
@@ -1458,18 +1566,21 @@ def query_live_data(
     counts_by_cat: Counter = Counter()
     ips_by_cat: dict[str, set[str]] = defaultdict(set)
     sessions: dict[tuple[str, str], dict[str, Any]] = {}
+    # Always track human sessions across the entire window so high_intent_ips is 100% accurate on any tab
+    extra_human_sessions: dict[str, dict[str, Any]] = {}
+    track_extra_humans = category_filter not in ("all", "human", "high_intent")
     events: deque[dict[str, Any]] = deque(maxlen=150)
 
     for (
         ip,
         ts_epoch,
         ts_date,
-        ts_time_hms,
+        ts_hms,
         method,
         clean_path,
         status,
         referer,
-        ua,
+        ua_trunc,
         accept_lang,
         sec_fetch_site,
         sec_fetch_mode,
@@ -1485,6 +1596,41 @@ def query_live_data(
             counts_by_cat[cat] += 1
             ips_by_cat[cat].add(ip)
 
+        if track_extra_humans and cat == "human":
+            hs = extra_human_sessions.get(ip)
+            if hs is None:
+                hs = {
+                    "ip": ip,
+                    "category": "human",
+                    "last_ts": ts_epoch,
+                    "browser": detect_browser(ua_trunc),
+                    "accept_lang": accept_lang,
+                    "sec_fetch_site": sec_fetch_site,
+                    "sec_fetch_mode": sec_fetch_mode,
+                    "channels": set(),
+                    "unique_paths": set(),
+                    "product_paths": set(),
+                    "hit_conversion_path": False,
+                }
+                extra_human_sessions[ip] = hs
+            hs["unique_paths"].add(clean_path)
+            if rep.is_product_content_path(clean_path, prefixes=prod_prefixes):
+                hs["product_paths"].add(clean_path)
+            if rep.is_high_intent_path(clean_path, keywords=conv_keywords) or detail_label == "规格书下载":
+                hs["hit_conversion_path"] = True
+            if accept_lang and (not hs["accept_lang"] or hs["accept_lang"] == "-" or ts_epoch >= hs["last_ts"]):
+                hs["accept_lang"] = accept_lang
+            if sec_fetch_site and (not hs["sec_fetch_site"] or hs["sec_fetch_site"] == "-"):
+                hs["sec_fetch_site"] = sec_fetch_site
+            if sec_fetch_mode and (not hs["sec_fetch_mode"] or hs["sec_fetch_mode"] == "-" or sec_fetch_mode == "navigate"):
+                hs["sec_fetch_mode"] = sec_fetch_mode
+            if ts_epoch >= hs["last_ts"]:
+                hs["last_ts"] = ts_epoch
+                hs["browser"] = detect_browser(ua_trunc)
+            ref_info_h = rep.classify_referer(referer, site_hosts=site_hosts)
+            if ref_info_h is not None:
+                hs["channels"].add(ref_info_h[0])
+
         # Category filtering (high_intent filters human sessions post-scoring)
         if category_filter == "high_intent":
             if cat != "human":
@@ -1493,14 +1639,13 @@ def query_live_data(
             if cat != category_filter:
                 continue
 
-        device, os_name = rep.classify_device_and_os(ua)
-        browser = detect_browser(ua)
+        device, os_name = rep.classify_device_and_os(ua_trunc)
+        browser = detect_browser(ua_trunc)
         ref_info = rep.classify_referer(referer, site_hosts=site_hosts)
         source_label = ref_info[1] if ref_info is not None else "站内跳转"
         channel = ref_info[0] if ref_info is not None else "Internal"
 
-        ts_str = ts_time_hms if ts_date == now_date else f"{ts_date.strftime('%m-%d')} {ts_time_hms}"
-        ua_trunc = ua[:220]
+        ts_str = ts_hms if ts_date == now_date else f"{ts_date.strftime('%m-%d')} {ts_hms}"
 
         events.append(
             {
@@ -1559,9 +1704,9 @@ def query_live_data(
         sess["hits"] += 1
         sess["statuses"][status] += 1
         sess["unique_paths"].add(clean_path)
-        if rep.is_product_content_path(clean_path):
+        if rep.is_product_content_path(clean_path, prefixes=prod_prefixes):
             sess["product_paths"].add(clean_path)
-        if rep.is_high_intent_path(clean_path) or detail_label == "规格书下载":
+        if rep.is_high_intent_path(clean_path, keywords=conv_keywords) or detail_label == "规格书下载":
             sess["hit_conversion_path"] = True
         if accept_lang:
             if not sess["accept_lang"] or (sess["accept_lang"] == "-" and accept_lang != "-"):
@@ -1599,21 +1744,67 @@ def query_live_data(
     parsed_items.clear()
     del parsed_items
 
-    sorted_sessions = sorted(sessions.values(), key=lambda s: -s["last_ts"])[:150]
+    # Full-window scan: keep ALL sessions in window (never truncate at 150 before scoring/filtering!)
+    all_sessions_list = list(sessions.values())
     recent_events = list(reversed(events))
-    events.clear()
 
     # Batch-fetch intel for all distinct IPs in ONE SQLite/RAM lookup
-    all_needed_ips = [s["ip"] for s in sorted_sessions] + [ev["ip"] for ev in recent_events]
+    all_needed_ips = (
+        [s["ip"] for s in all_sessions_list]
+        + [ev["ip"] for ev in recent_events]
+        + list(extra_human_sessions.keys())
+    )
     intel_map = intel_svc.get_fast_many(all_needed_ips)
 
-    if auto_deep_check:
-        human_ips = [s["ip"] for s in sorted_sessions if s["category"] == "human"][:10]
-        intel_svc.schedule_background_check(human_ips, max_new=6)
+    def _evaluate_disguised(cat_name: str, intel_obj: dict[str, Any], locale_chk: dict[str, Any]) -> tuple[bool, list[str]]:
+        reasons_d: list[str] = []
+        if cat_name == "human":
+            if (
+                intel_obj.get("is_datacenter")
+                or intel_obj.get("is_vpn")
+                or intel_obj.get("is_proxy")
+                or intel_obj.get("is_tor")
+                or (isinstance(intel_obj.get("risk_score"), (int, float)) and intel_obj["risk_score"] >= 60)
+            ):
+                reasons_d.append("机房/代理疑似伪装")
+            if locale_chk.get("suspicious"):
+                reasons_d.append(locale_chk["label"])
+        return (bool(reasons_d), reasons_d)
 
-    session_out: list[dict[str, Any]] = []
     high_intent_count = 0
-    for s in sorted_sessions:
+    if track_extra_humans:
+        for hs in extra_human_sessions.values():
+            h_intel = intel_map.get(hs["ip"]) or intel_svc.get_fast(hs["ip"])
+            h_lang = rep.parse_accept_language(hs["accept_lang"])
+            h_lc = evaluate_locale_consistency(
+                country_code=str(h_intel.get("country_code") or ""),
+                lang_info=h_lang,
+                sec_fetch_mode=hs["sec_fetch_mode"],
+                sec_fetch_site=hs["sec_fetch_site"],
+                browser=hs["browser"],
+                category="human",
+            )
+            h_disg, _ = _evaluate_disguised("human", h_intel, h_lc)
+            is_hi, _sc, _rs = evaluate_high_intent(
+                hs,
+                h_intel,
+                h_disg,
+                locale_check=h_lc,
+                lang_info=h_lang,
+                sec_fetch_mode=hs["sec_fetch_mode"],
+            )
+            if is_hi:
+                high_intent_count += 1
+
+    country_facets: Counter = Counter()
+    country_labels: dict[str, str] = {}
+    lang_facets: Counter = Counter()
+    lang_labels: dict[str, str] = {}
+    total_in_category = 0
+    scored_rows: list[dict[str, Any]] = []
+    deep_check_priority: list[tuple[int, float, str]] = []
+
+    for s in all_sessions_list:
         intel = intel_map.get(s["ip"]) or intel_svc.get_fast(s["ip"])
         lang_info = rep.parse_accept_language(s["accept_lang"])
         locale_check = evaluate_locale_consistency(
@@ -1624,26 +1815,7 @@ def query_live_data(
             browser=s["browser"],
             category=s["category"],
         )
-        local_time = format_visitor_local_time(
-            s["last_ts"],
-            str(intel.get("timezone") or ""),
-            intel.get("tz_offset_sec") if isinstance(intel.get("tz_offset_sec"), int) else None,
-        )
-
-        disguised_reasons: list[str] = []
-        if s["category"] == "human":
-            if (
-                intel.get("is_datacenter")
-                or intel.get("is_vpn")
-                or intel.get("is_proxy")
-                or intel.get("is_tor")
-                or (isinstance(intel.get("risk_score"), (int, float)) and intel["risk_score"] >= 60)
-            ):
-                disguised_reasons.append("机房/代理疑似伪装")
-            if locale_check.get("suspicious"):
-                disguised_reasons.append(locale_check["label"])
-        disguised_warning = bool(disguised_reasons)
-
+        disguised_warning, disguised_reasons = _evaluate_disguised(s["category"], intel, locale_check)
         high_intent, intent_score, intent_reasons = evaluate_high_intent(
             s,
             intel,
@@ -1652,15 +1824,41 @@ def query_live_data(
             lang_info=lang_info,
             sec_fetch_mode=s["sec_fetch_mode"],
         )
-        if high_intent:
+        if not track_extra_humans and high_intent:
             high_intent_count += 1
         if category_filter == "high_intent" and not high_intent:
             continue
 
+        total_in_category += 1
+
+        if auto_deep_check and s["category"] == "human":
+            deep_check_priority.append((1 if high_intent else 0, s["last_ts"], s["ip"]))
+
+        cc = str(intel.get("country_code") or "").upper().strip()
+        c_label = str(intel.get("country") or "Unknown").strip()
+        c_key = cc or c_label
+        country_facets[c_key] += 1
+        country_labels[c_key] = f"{c_label} ({cc})" if cc and cc not in c_label else c_label
+
+        if lang_info.get("captured"):
+            if lang_info.get("present"):
+                l_base = str(lang_info.get("base") or "").lower()
+                if l_base:
+                    lang_facets[l_base] += 1
+                    lang_labels[l_base] = str(lang_info.get("label") or l_base)
+            else:
+                lang_facets["missing"] += 1
+                lang_labels["missing"] = "缺失语言头"
+
         primary_source = s["sources"].most_common(1)[0][0] if s["sources"] else "Direct / No Referrer"
+        latest_path = s["trail"][-1]["path"] if s["trail"] else "/"
         latest_status = s["trail"][-1]["status"] if s["trail"] else 200
-        session_out.append(
+        scored_rows.append(
             {
+                "_last_ts": s["last_ts"],
+                "_cc": cc,
+                "_country": c_label,
+                "_unique_paths": tuple(s["unique_paths"]),
                 "ip": s["ip"],
                 "category": s["category"],
                 "category_detail": s["category_detail"],
@@ -1670,8 +1868,8 @@ def query_live_data(
                 "intent_score": intent_score,
                 "intent_reasons": intent_reasons,
                 "last_time": s["last_time"],
-                "local_time": local_time,
                 "hits": s["hits"],
+                "unique_path_count": len(s["unique_paths"]),
                 "latest_status": latest_status,
                 "device": s["device"],
                 "os": s["os"],
@@ -1681,14 +1879,18 @@ def query_live_data(
                 "locale_check": locale_check,
                 "sec_fetch_site": s["sec_fetch_site"],
                 "sec_fetch_mode": s["sec_fetch_mode"],
+                "channels": sorted(s["channels"]),
                 "source": primary_source,
-                "latest_path": s["trail"][-1]["path"] if s["trail"] else "/",
+                "latest_path": latest_path,
                 "trail": list(reversed(s["trail"])),
                 "intel": intel,
             }
         )
-        if len(session_out) >= 120:
-            break
+
+    if auto_deep_check and deep_check_priority:
+        deep_check_priority.sort(key=lambda t: (-t[0], -t[1]))
+        human_ips = [t[2] for t in deep_check_priority[:10]]
+        intel_svc.schedule_background_check(human_ips, max_new=6)
 
     for ev in recent_events:
         ev_lang = rep.parse_accept_language(ev.pop("_accept_lang", ""))
@@ -1702,6 +1904,15 @@ def query_live_data(
             ev_intel.get("tz_offset_sec") if isinstance(ev_intel.get("tz_offset_sec"), int) else None,
         )
 
+    facets_countries = [
+        {"code": k, "label": country_labels.get(k, k), "count": cnt}
+        for k, cnt in country_facets.most_common(40)
+    ]
+    facets_langs = [
+        {"code": k, "label": lang_labels.get(k, k), "count": cnt}
+        for k, cnt in lang_facets.most_common(25)
+    ]
+
     return {
         "domain": domain,
         "window": window_key,
@@ -1710,6 +1921,7 @@ def query_live_data(
         "truncated": truncated,
         "scanned_mb": round(bytes_read / (1024 * 1024), 2),
         "max_tail_mb": int(MAX_TAIL_READ_BYTES // (1024 * 1024)),
+        "total_in_category": total_in_category,
         "counts": {
             "human_hits": counts_by_cat["human"],
             "human_ips": len(ips_by_cat["human"]),
@@ -1721,9 +1933,192 @@ def query_live_data(
             "scanner_hits": counts_by_cat["scanner"],
             "scanner_ips": len(ips_by_cat["scanner"]),
         },
-        "sessions": session_out,
+        "facets": {
+            "countries": facets_countries,
+            "langs": facets_langs,
+        },
+        "scored_rows": scored_rows,
         "events": recent_events,
     }
+
+
+def slice_live_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    page: int = 1,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    sort_by: str = "recent",
+    country_filter: str = "",
+    lang_filter: str = "",
+    channel_filter: str = "",
+    q_filter: str = "",
+    hide_disguised: bool = False,
+    return_all_sessions: bool = False,
+) -> dict[str, Any]:
+    """Filter, sort, and paginate an immutable live snapshot in milliseconds without re-reading logs."""
+    if sort_by not in ("recent", "pv", "intent"):
+        sort_by = "recent"
+    if page_size not in ALLOWED_PAGE_SIZES:
+        page_size = DEFAULT_PAGE_SIZE
+    page = max(1, int(page or 1))
+    cf = (country_filter or "").strip()
+    cf_up = cf.upper()
+    cf_low = cf.lower()
+    lf = (lang_filter or "").strip().lower()
+    chf = (channel_filter or "").strip()
+    qf = (q_filter or "").strip().lower()
+
+    filtered: list[dict[str, Any]] = []
+    for r in snapshot["scored_rows"]:
+        if hide_disguised and r["disguised_warning"]:
+            continue
+        if cf:
+            if cf_up != r["_cc"] and cf_low != r["_country"].lower():
+                continue
+        if lf:
+            lang_info = r["lang"]
+            if lf == "exclude_zh":
+                if lang_info.get("present") and str(lang_info.get("base") or "").lower() == "zh":
+                    continue
+            elif lf == "missing":
+                if not (lang_info.get("captured") and not lang_info.get("present")):
+                    continue
+            else:
+                if not lang_info.get("present"):
+                    continue
+                if (
+                    str(lang_info.get("base") or "").lower() != lf
+                    and str(lang_info.get("primary") or "").lower() != lf
+                ):
+                    continue
+        if chf:
+            chans = r["channels"]
+            if chf == "Direct":
+                if "Direct" not in chans and chans:
+                    continue
+            elif chf not in chans:
+                continue
+        if qf:
+            intel = r["intel"]
+            haystack_parts = (
+                r["ip"],
+                r["latest_path"],
+                r["source"],
+                r["_country"],
+                r["_cc"],
+                str(intel.get("city") or ""),
+                str(intel.get("org") or ""),
+                str(intel.get("isp") or ""),
+                str(intel.get("asn") or ""),
+                r["ua"],
+            )
+            if not any(qf in part.lower() for part in haystack_parts if part):
+                if not any(qf in up.lower() for up in r["_unique_paths"]):
+                    continue
+        filtered.append(r)
+
+    if sort_by == "pv":
+        filtered.sort(key=lambda r: (-r["hits"], -r["_last_ts"]))
+    elif sort_by == "intent":
+        filtered.sort(key=lambda r: (-int(r["high_intent"]), -r["intent_score"], -r["hits"], -r["_last_ts"]))
+    else:
+        filtered.sort(key=lambda r: -r["_last_ts"])
+
+    filtered_total = len(filtered)
+    total_pages = max(1, (filtered_total + page_size - 1) // page_size)
+    if return_all_sessions:
+        selected_rows = filtered[:MAX_CSV_EXPORT_ROWS]
+        page = 1
+    else:
+        page = min(page, total_pages)
+        start_idx = (page - 1) * page_size
+        selected_rows = filtered[start_idx : start_idx + page_size]
+
+    session_out: list[dict[str, Any]] = []
+    for row in selected_rows:
+        out_row = dict(row)
+        last_ts = out_row.pop("_last_ts")
+        out_row.pop("_cc", None)
+        out_row.pop("_country", None)
+        out_row.pop("_unique_paths", None)
+        intel = out_row["intel"]
+        out_row["local_time"] = format_visitor_local_time(
+            last_ts,
+            str(intel.get("timezone") or ""),
+            intel.get("tz_offset_sec") if isinstance(intel.get("tz_offset_sec"), int) else None,
+        )
+        session_out.append(out_row)
+
+    return {
+        "domain": snapshot["domain"],
+        "window": snapshot["window"],
+        "window_label": snapshot["window_label"],
+        "updated": snapshot["updated"],
+        "truncated": snapshot["truncated"],
+        "scanned_mb": snapshot["scanned_mb"],
+        "max_tail_mb": snapshot["max_tail_mb"],
+        "counts": snapshot["counts"],
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total_sessions": snapshot["total_in_category"],
+            "filtered_sessions": filtered_total,
+            "total_pages": total_pages,
+            "has_prev": page > 1,
+            "has_next": page < total_pages,
+            "sort": sort_by,
+        },
+        "facets": snapshot["facets"],
+        "sessions": session_out,
+        "events": snapshot["events"],
+    }
+
+
+def query_live_data(
+    domain: str,
+    window_key: str,
+    category_filter: str,
+    log_dir: str,
+    intel_svc: IpIntelService,
+    auto_deep_check: bool = True,
+    internal_ips: set[str] | None = None,
+    now_bjt: dt.datetime | None = None,
+    *,
+    sites: list[dict[str, Any]] | None = None,
+    page: int = 1,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    sort_by: str = "recent",
+    country_filter: str = "",
+    lang_filter: str = "",
+    channel_filter: str = "",
+    q_filter: str = "",
+    hide_disguised: bool = False,
+    return_all_sessions: bool = False,
+) -> dict[str, Any]:
+    """Build real-time visitor sessions (full-window scan, server-side filter/sort/pagination) and raw hit stream."""
+    snap = build_live_snapshot(
+        domain=domain,
+        window_key=window_key,
+        category_filter=category_filter,
+        log_dir=log_dir,
+        intel_svc=intel_svc,
+        auto_deep_check=auto_deep_check,
+        internal_ips=internal_ips,
+        now_bjt=now_bjt,
+        sites=sites,
+    )
+    return slice_live_snapshot(
+        snap,
+        page=page,
+        page_size=page_size,
+        sort_by=sort_by,
+        country_filter=country_filter,
+        lang_filter=lang_filter,
+        channel_filter=channel_filter,
+        q_filter=q_filter,
+        hide_disguised=hide_disguised,
+        return_all_sessions=return_all_sessions,
+    )
 
 
 def query_ip_cross_site(
@@ -1807,7 +2202,7 @@ def query_ip_cross_site(
 
 
 def render_live_ui_html(
-    sites: list[dict[str, str]],
+    sites: list[dict[str, Any]],
     portal_domain: str = "analytics.example.com",
 ) -> str:
     default_site = sites[0]["domain"] if sites else "example.com"
@@ -1832,52 +2227,64 @@ def render_live_ui_html(
   }}
   * {{ box-sizing: border-box; }}
   body {{ margin:0; background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif; font-size:13.5px; line-height:1.5; }}
-  .topbar {{ background:var(--ink); color:#FFF; border-bottom:3px solid var(--accent); padding:12px 20px; position:sticky; top:0; z-index:50; }}
-  .topbar-inner {{ max-width:1380px; margin:0 auto; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }}
-  .brand-row {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; }}
-  .back-btn {{ background:var(--accent); color:#FFF; text-decoration:none; font-weight:600; padding:6px 12px; border-radius:6px; font-size:13px; }}
+  .topbar {{ background:var(--ink); color:#FFF; border-bottom:3px solid var(--accent); padding:10px 16px; position:sticky; top:0; z-index:50; }}
+  .topbar-inner {{ max-width:1440px; margin:0 auto; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }}
+  .brand-row {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+  .back-btn {{ background:var(--accent); color:#FFF; text-decoration:none; font-weight:600; padding:6px 11px; border-radius:6px; font-size:12.5px; }}
   .back-btn:hover {{ background:#A50D26; }}
-  .ga-btn {{ background:#1E293B; color:#E2E8F0; text-decoration:none; border:1px solid #334155; padding:5px 11px; border-radius:6px; font-size:13px; }}
+  .ga-btn {{ background:#1E293B; color:#E2E8F0; text-decoration:none; border:1px solid #334155; padding:5px 10px; border-radius:6px; font-size:12.5px; }}
   .ga-btn:hover {{ background:#334155; color:#FFF; }}
-  select, input[type=text] {{ background:#1E293B; color:#FFF; border:1px solid #334155; border-radius:6px; padding:6px 10px; font-size:13px; height:32px; }}
-  .ctrl-row {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
-  .pill-btn {{ background:#1E293B; color:#CBD5E1; border:1px solid #334155; border-radius:6px; padding:5px 10px; font-size:12.5px; cursor:pointer; }}
+  .topbar select {{ background:#1E293B; color:#FFF; border:1px solid #334155; border-radius:6px; padding:5px 9px; font-size:12.5px; height:32px; }}
+  .ctrl-row {{ display:flex; align-items:center; gap:7px; flex-wrap:wrap; }}
+  .pill-btn {{ background:#1E293B; color:#CBD5E1; border:1px solid #334155; border-radius:6px; padding:5px 9px; font-size:12px; cursor:pointer; }}
   .pill-btn.active, .pill-btn:hover {{ background:#FFF; color:var(--ink); border-color:#FFF; font-weight:600; }}
-  .wrap {{ max-width:1380px; margin:18px auto 40px; padding:0 18px; }}
-  .stats-grid {{ display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:12px; margin-bottom:14px; }}
-  .stat-card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; cursor:pointer; transition:border-color .15s, box-shadow .15s; }}
+  .wrap {{ max-width:1440px; margin:16px auto 38px; padding:0 14px; }}
+  .stats-grid {{ display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:11px; margin-bottom:12px; }}
+  .stat-card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; cursor:pointer; transition:border-color .15s, box-shadow .15s; }}
   .stat-card:hover, .stat-card.active {{ border-color:var(--accent); box-shadow:0 4px 14px rgba(16,20,24,.07); }}
   .stat-lbl {{ font-size:12px; color:var(--muted); display:flex; align-items:center; justify-content:space-between; }}
-  .stat-val {{ font-size:22px; font-weight:700; margin-top:4px; font-variant-numeric:tabular-nums; }}
-  .stat-sub {{ font-size:12px; color:#475569; margin-top:2px; }}
-  .toolbar {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:14px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }}
-  .tabs {{ display:flex; gap:6px; flex-wrap:wrap; }}
-  .tab {{ border:1px solid #CBD5E1; background:#FFF; color:var(--ink); border-radius:6px; padding:5px 12px; font-size:13px; cursor:pointer; font-weight:600; }}
+  .stat-val {{ font-size:21px; font-weight:700; margin-top:3px; font-variant-numeric:tabular-nums; }}
+  .stat-sub {{ font-size:11.5px; color:#475569; margin-top:2px; }}
+  .toolbar {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:10px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }}
+  .filter-bar {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:9px 12px; margin-bottom:12px; display:flex; flex-wrap:wrap; align-items:center; gap:8px; }}
+  .filter-bar select, .filter-bar input[type=text] {{ background:#F8FAFC; color:var(--ink); border:1px solid #CBD5E1; border-radius:6px; padding:4px 8px; font-size:12px; height:30px; }}
+  .filter-bar input[type=text] {{ width:195px; }}
+  .chk-lbl {{ display:inline-flex; align-items:center; gap:5px; font-size:12px; color:#334155; cursor:pointer; user-select:none; padding:0 4px; }}
+  .filter-right {{ margin-left:auto; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }}
+  .tabs {{ display:flex; gap:5px; flex-wrap:wrap; }}
+  .tab {{ border:1px solid #CBD5E1; background:#FFF; color:var(--ink); border-radius:6px; padding:5px 10px; font-size:12.5px; cursor:pointer; font-weight:600; }}
   .tab.active {{ background:var(--ink); color:#FFF; border-color:var(--ink); }}
   .tab.gold {{ border-color:#F59E0B; color:#92400E; background:#FFFBEB; }}
   .tab.gold.active {{ background:#D97706; color:#FFF; border-color:#D97706; }}
   .lookup-box {{ display:flex; align-items:center; gap:6px; }}
-  .lookup-box input {{ background:#F8FAFC; color:var(--ink); border:1px solid #CBD5E1; width:190px; }}
-  .btn-sm {{ border:1px solid #CBD5E1; background:#FFF; color:var(--ink); border-radius:6px; padding:5px 9px; font-size:12px; cursor:pointer; font-weight:600; white-space:nowrap; }}
+  .lookup-box input {{ background:#F8FAFC; color:var(--ink); border:1px solid #CBD5E1; border-radius:6px; padding:5px 9px; font-size:12.5px; height:30px; width:185px; }}
+  .btn-sm {{ border:1px solid #CBD5E1; background:#FFF; color:var(--ink); border-radius:6px; padding:4px 8px; font-size:11.5px; cursor:pointer; font-weight:600; white-space:nowrap; }}
   .btn-sm:hover {{ background:#F1F5F9; }}
+  .btn-sm:disabled {{ opacity:.45; cursor:not-allowed; }}
   .btn-sm.red {{ background:var(--accent); color:#FFF; border-color:var(--accent); }}
   .btn-sm.red:hover {{ background:#A50D26; }}
+  .btn-sm.green {{ background:var(--green); color:#FFF; border-color:var(--green); }}
+  .btn-sm.green:hover {{ background:#115E59; }}
   .panel {{ background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }}
   .table-wrap {{ overflow-x:auto; }}
-  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
-  th {{ background:#F8FAFC; color:#475569; font-weight:600; text-align:left; padding:9px 10px; border-bottom:1px solid #CBD5E1; white-space:nowrap; }}
-  table.live-tbl th {{ white-space:normal; word-break:keep-all; line-height:1.35; }}
-  table.live-tbl th.actions-col {{ white-space:nowrap; }}
-  td {{ padding:9px 10px; border-bottom:1px solid #EEF2F6; vertical-align:top; }}
+  table {{ width:100%; border-collapse:collapse; font-size:12.5px; }}
+  th {{ background:#F8FAFC; color:#475569; font-weight:600; text-align:left; padding:8px 8px; border-bottom:1px solid #CBD5E1; white-space:nowrap; }}
+  table.live-tbl th {{ white-space:normal; word-break:keep-all; line-height:1.3; font-size:12px; }}
+  td {{ padding:8px 8px; border-bottom:1px solid #EEF2F6; vertical-align:top; }}
   tr:hover td {{ background:#FAFBFD; }}
-  .path-cell {{ min-width:210px; max-width:340px; }}
-  .path-url {{ overflow-wrap:break-word; word-break:break-word; }}
-  .actions-col {{ position:sticky; right:0; background:var(--card); box-shadow:-6px 0 12px -8px rgba(15,23,42,.18); z-index:2; white-space:nowrap; }}
-  th.actions-col {{ background:#F8FAFC; z-index:3; }}
+  .col-time {{ width:94px; white-space:nowrap; }}
+  .col-type {{ min-width:112px; max-width:162px; }}
+  .col-ip {{ min-width:148px; max-width:190px; }}
+  .col-intel {{ min-width:148px; max-width:205px; }}
+  .col-dev {{ min-width:138px; max-width:186px; }}
+  .path-cell {{ min-width:170px; max-width:265px; }}
+  .path-url {{ overflow-wrap:break-word; word-break:break-word; font-size:12px; }}
+  .actions-col {{ position:sticky; right:0; background:var(--card); box-shadow:-6px 0 12px -8px rgba(15,23,42,.15); z-index:2; white-space:nowrap; width:142px; }}
+  th.actions-col {{ background:#F8FAFC; z-index:3; white-space:nowrap !important; }}
   tr:hover td.actions-col {{ background:#FAFBFD; }}
-  .action-btns {{ display:flex; flex-wrap:nowrap; gap:5px; }}
+  .action-btns {{ display:flex; flex-wrap:nowrap; gap:4px; }}
   .mono {{ font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }}
-  .tag {{ display:inline-block; font-size:11.5px; font-weight:600; padding:2px 7px; border-radius:999px; margin:0 4px 4px 0; white-space:nowrap; }}
+  .tag {{ display:inline-block; font-size:11px; font-weight:600; padding:1.5px 6px; border-radius:999px; margin:0 3px 3px 0; white-space:normal; max-width:100%; line-height:1.3; vertical-align:top; }}
   .t-human {{ background:var(--green-bg); color:var(--green); }}
   .t-intent {{ background:#FEF3C7; color:#92400E; border:1px solid #F59E0B; }}
   .t-official {{ background:var(--blue-bg); color:var(--blue); }}
@@ -1889,30 +2296,41 @@ def render_live_ui_html(
   .t-neutral {{ background:#F1F5F9; color:#334155; }}
   .t-broadcast {{ background:#FFEDD5; color:#9A3412; }}
   .t-native {{ background:#E0F2FE; color:#075985; }}
-  .st {{ display:inline-block; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11.5px; font-weight:700; padding:1px 6px; border-radius:4px; }}
+  .st {{ display:inline-block; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11px; font-weight:700; padding:1px 5px; border-radius:4px; }}
   .st-2xx {{ background:#DCFCE7; color:#166534; }}
   .st-3xx {{ background:#F1F5F9; color:#475569; }}
   .st-4xx {{ background:#FEF3C7; color:#92400E; }}
   .st-5xx {{ background:#FEE2E2; color:#B91C1C; }}
-  .muted {{ color:var(--muted); font-size:12px; }}
+  .muted {{ color:var(--muted); font-size:11.5px; }}
   .trail-box {{ margin:0; background:#F8FAFC; border:1px solid #E2E8F0; border-left:3px solid var(--accent); border-radius:6px; padding:10px 12px; font-size:12px; }}
   .trail-tr td {{ background:#FAFBFD; padding-top:4px; padding-bottom:12px; }}
   .trail-row {{ display:flex; gap:12px; align-items:center; padding:4px 0; border-bottom:1px dashed #E2E8F0; }}
   .trail-row:last-child {{ border-bottom:none; }}
   .trail-path {{ overflow-wrap:anywhere; word-break:break-word; flex:1; }}
-  .manual-res {{ background:#FFF; border:1px solid #CBD5E1; border-left:4px solid var(--accent); border-radius:8px; padding:12px 16px; margin-bottom:14px; display:none; }}
-  .trunc-warn {{ background:#FFFBEB; border:1px solid #FCD34D; color:#92400E; border-radius:8px; padding:8px 14px; margin-bottom:12px; font-size:12.5px; display:none; }}
+  .manual-res {{ background:#FFF; border:1px solid #CBD5E1; border-left:4px solid var(--accent); border-radius:8px; padding:12px 16px; margin-bottom:12px; display:none; }}
+  .trunc-warn {{ background:#FFFBEB; border:1px solid #FCD34D; color:#92400E; border-radius:8px; padding:8px 14px; margin-bottom:10px; font-size:12.5px; display:none; }}
   .cross-wrap {{ overflow-x:auto; margin-top:8px; }}
   .cross-tbl {{ width:100%; font-size:12px; border:1px solid #E2E8F0; border-radius:6px; overflow:hidden; }}
   .cross-tbl th, .cross-tbl td {{ padding:5px 8px; }}
-  .live-dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; background:#22C55E; margin-right:6px; }}
+  .live-dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; background:#22C55E; margin-right:5px; }}
   .tab-sep {{ width:1px; background:#CBD5E1; margin:0 4px; }}
+  .pager-bar {{ display:none; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding:10px 14px; background:#F8FAFC; border-top:1px solid var(--line); font-size:12.5px; }}
+  .pager-ctrl {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }}
+  .pager-ctrl select {{ background:#FFF; color:var(--ink); border:1px solid #CBD5E1; border-radius:6px; padding:3px 7px; font-size:12px; height:28px; }}
+  .trends-wrap {{ padding:16px; }}
+  .trends-head {{ display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; margin-bottom:12px; }}
+  .trends-kpis {{ display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; margin-bottom:14px; }}
+  .trends-kpi {{ background:#F8FAFC; border:1px solid #E2E8F0; border-radius:8px; padding:10px 12px; }}
+  .trends-kpi .k-lbl {{ font-size:11.5px; color:var(--muted); }}
+  .trends-kpi .k-val {{ font-size:19px; font-weight:700; margin-top:2px; font-variant-numeric:tabular-nums; }}
+  .trends-svg-box {{ background:#FFF; border:1px solid #E2E8F0; border-radius:8px; padding:12px; margin-bottom:14px; overflow-x:auto; }}
+  .trends-legend {{ display:flex; gap:14px; flex-wrap:wrap; font-size:12px; color:#475569; margin-bottom:6px; }}
+  .lg-dot {{ display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:middle; }}
   @media (max-width: 1180px) {{
-    .path-cell {{ min-width:170px; max-width:250px; }}
+    .path-cell {{ min-width:150px; max-width:220px; }}
   }}
   @media (max-width: 960px) {{
-    .stats-grid {{ grid-template-columns:repeat(2, minmax(0,1fr)); }}
-    .path-cell {{ max-width:200px; }}
+    .stats-grid, .trends-kpis {{ grid-template-columns:repeat(2, minmax(0,1fr)); }}
   }}
   @media (max-width: 768px) {{
     .topbar {{ padding:10px 12px; position:static; }}
@@ -1929,7 +2347,10 @@ def render_live_ui_html(
     .stat-lbl .tag {{ display:none; }}
     .stat-val {{ font-size:17px; }}
     .stat-sub {{ font-size:11px; }}
-    .toolbar {{ padding:10px; gap:8px; margin-bottom:10px; }}
+    .toolbar, .filter-bar {{ padding:10px; gap:7px; margin-bottom:10px; }}
+    .filter-bar select, .filter-bar input[type=text] {{ flex:1 1 calc(50% - 6px); min-width:0; width:auto; height:34px; }}
+    .filter-right {{ width:100%; margin-left:0; }}
+    .filter-right .btn-sm {{ flex:1 1 auto; min-height:34px; text-align:center; }}
     .tabs {{ width:100%; gap:5px; }}
     .tab-sep {{ display:none; }}
     .tab {{ padding:6px 9px; font-size:12px; min-height:34px; }}
@@ -1938,13 +2359,15 @@ def render_live_ui_html(
     .lookup-box .btn-sm {{ min-height:36px; padding:6px 12px; }}
     .panel {{ background:transparent; border:none; overflow:visible; }}
     .table-wrap {{ overflow:visible; }}
+    .pager-bar {{ border:1px solid var(--line); border-radius:10px; background:var(--card); margin-top:8px; }}
+    .trends-wrap {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }}
     table.live-tbl, table.live-tbl tbody, table.live-tbl tr, table.live-tbl td {{ display:block; width:100%; }}
     table.live-tbl thead {{ display:none; }}
     table.live-tbl tr.visitor-row {{ background:var(--card); border:1px solid var(--line); border-radius:10px; margin-bottom:10px; padding:10px 12px; box-shadow:0 1px 3px rgba(15,23,42,.04); }}
     table.live-tbl tr.visitor-row.has-trail {{ border-bottom-left-radius:0; border-bottom-right-radius:0; margin-bottom:0; border-bottom:none; }}
     table.live-tbl tr.trail-tr {{ background:#F8FAFC; border:1px solid var(--line); border-top:none; border-radius:0 0 10px 10px; margin-bottom:10px; padding:0 10px 10px; }}
     table.live-tbl tr.trail-tr td {{ padding:0; border:none; background:transparent; }}
-    table.live-tbl tr.visitor-row td {{ padding:5px 0; border-bottom:1px dashed #EEF2F6; max-width:none !important; min-width:0 !important; white-space:normal !important; }}
+    table.live-tbl tr.visitor-row td {{ padding:5px 0; border-bottom:1px dashed #EEF2F6; max-width:none !important; min-width:0 !important; width:100% !important; white-space:normal !important; }}
     table.live-tbl tr.visitor-row td:last-child {{ border-bottom:none; padding-bottom:0; padding-top:8px; }}
     table.live-tbl tr.visitor-row td[data-label]::before {{ content:attr(data-label); display:block; font-size:11px; font-weight:600; color:var(--muted); margin-bottom:2px; }}
     table.live-tbl td.actions-col {{ position:static; box-shadow:none; background:transparent !important; }}
@@ -2013,6 +2436,7 @@ def render_live_ui_html(
       <span class="tab-sep"></span>
       <button class="tab active" data-view="sessions">按访客 IP 聚合</button>
       <button class="tab" data-view="events">秒级原始流水</button>
+      <button class="tab" data-view="trends">📈 长期趋势</button>
     </div>
     <div class="lookup-box">
       <input id="manual-ip" type="text" placeholder="输入任意 IP 体检 + 多站关联..." aria-label="手动体检 IP">
@@ -2020,27 +2444,79 @@ def render_live_ui_html(
     </div>
   </div>
 
+  <div class="filter-bar" id="filter-bar">
+    <select id="sort-select" aria-label="排序方式">
+      <option value="recent">排序：最近活跃</option>
+      <option value="pv">排序：访问次数 (PV)</option>
+      <option value="intent">排序：高意向评分</option>
+    </select>
+    <select id="country-select" aria-label="按国家筛选">
+      <option value="">全部国家/地区</option>
+    </select>
+    <select id="lang-select" aria-label="按浏览器语言筛选">
+      <option value="">全部浏览器语言</option>
+      <option value="exclude_zh">仅海外语言（排除中文）</option>
+      <option value="missing">缺失语言头（疑似脚本）</option>
+    </select>
+    <select id="channel-select" aria-label="按来源渠道筛选">
+      <option value="">全部来源渠道</option>
+      <option value="Organic Search">Organic Search</option>
+      <option value="AI Search &amp; Assistants">AI Search &amp; Assistants</option>
+      <option value="Direct">Direct</option>
+      <option value="Social">Social</option>
+      <option value="Referral">Referral</option>
+    </select>
+    <input id="filter-q" type="text" placeholder="搜 IP / 路径 / 来源 / 运营商..." aria-label="关键字筛选">
+    <label class="chk-lbl"><input type="checkbox" id="hide-disguised"> 隐藏疑似伪装</label>
+    <div class="filter-right">
+      <button id="reset-filters" class="btn-sm">重置筛选</button>
+      <button id="export-csv-btn" class="btn-sm green">⬇ 导出 CSV</button>
+    </div>
+  </div>
+
   <section class="panel">
     <div class="table-wrap" id="table-container">
       <div style="padding:36px;text-align:center;color:#64748B;">正在读取实时访问日志...</div>
+    </div>
+    <div class="pager-bar" id="pager-bar">
+      <div id="pager-info" class="muted"></div>
+      <div class="pager-ctrl">
+        <span>每页</span>
+        <select id="page-size-select" aria-label="每页显示条数">
+          <option value="50">50</option>
+          <option value="100">100</option>
+          <option value="200">200</option>
+        </select>
+        <button id="prev-page-btn" class="btn-sm">← 上一页</button>
+        <button id="next-page-btn" class="btn-sm">下一页 →</button>
+      </div>
     </div>
   </section>
 </main>
 
 <script>
 (function() {{
-  const $ = id => document.getElementById(id);
-  const qa = s => document.querySelectorAll(s);
   const params = new URLSearchParams(location.search);
-  const reqWin = params.get('win');
+  const $ = id => document.getElementById(id);
   let state = {{
     site: params.get('site') || '{html.escape(default_site)}',
-    win: (reqWin === 'today' ? '24h' : reqWin) || '30m',
+    win: (w => w === 'today' ? '24h' : (w || '30m'))(params.get('win')),
     cat: 'all',
     view: 'sessions',
+    page: 1,
+    pageSize: 50,
+    sort: 'recent',
+    country: '',
+    lang: '',
+    channel: '',
+    q: '',
+    hideDisguised: false,
+    trendsDays: 90,
+    trendsScope: 'site',
     auto: true,
     expanded: new Set(),
-    lastData: null
+    lastData: null,
+    lastTrends: null
   }};
 
   const siteSel = $('site-select');
@@ -2062,10 +2538,57 @@ def render_live_ui_html(
 
   function syncLinks() {{
     $('ga-link').href = '../sites/' + encodeURIComponent(state.site) + '/7d.html';
-    qa('[data-win]').forEach(b => b.classList.toggle('active', b.dataset.win === state.win));
-    qa('[data-cat-tab]').forEach(b => b.classList.toggle('active', b.dataset.catTab === state.cat));
-    qa('.stat-card').forEach(c => c.classList.toggle('active', c.dataset.cat === state.cat));
-    qa('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+    document.querySelectorAll('[data-win]').forEach(b => b.classList.toggle('active', b.dataset.win === state.win));
+    document.querySelectorAll('[data-cat-tab]').forEach(b => b.classList.toggle('active', b.dataset.catTab === state.cat));
+    document.querySelectorAll('.stat-card').forEach(c => c.classList.toggle('active', c.dataset.cat === state.cat));
+    document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+    $('filter-bar').style.display = state.view === 'sessions' ? 'flex' : 'none';
+    if (state.view !== 'sessions') $('pager-bar').style.display = 'none';
+  }}
+
+  function buildFilterQuery(includePage) {{
+    const sp = new URLSearchParams();
+    sp.set('site', state.site);
+    sp.set('window', state.win);
+    sp.set('category', state.cat);
+    sp.set('sort', state.sort);
+    if (state.country) sp.set('country', state.country);
+    if (state.lang) sp.set('lang', state.lang);
+    if (state.channel) sp.set('channel', state.channel);
+    if (state.q) sp.set('q', state.q);
+    if (state.hideDisguised) sp.set('hide_disguised', '1');
+    if (includePage) {{
+      sp.set('page', String(state.page));
+      sp.set('page_size', String(state.pageSize));
+    }}
+    return sp.toString();
+  }}
+
+  function syncFacets(facets) {{
+    if (!facets) return;
+    const cSel = $('country-select');
+    const cPrev = state.country;
+    let cHtml = '<option value="">全部国家/地区</option>';
+    for (const item of (facets.countries || [])) {{
+      cHtml += '<option value="' + esc(item.code) + '">' + esc(item.label) + ' (' + item.count + ')</option>';
+    }}
+    if (cPrev && !(facets.countries || []).some(i => i.code === cPrev)) {{
+      cHtml += '<option value="' + esc(cPrev) + '">' + esc(cPrev) + '</option>';
+    }}
+    cSel.innerHTML = cHtml;
+    cSel.value = cPrev;
+
+    const lSel = $('lang-select');
+    const lPrev = state.lang;
+    let lHtml = '<option value="">全部浏览器语言</option>' +
+      '<option value="exclude_zh">仅海外语言（排除中文）</option>' +
+      '<option value="missing">缺失语言头（疑似脚本）</option>';
+    for (const item of (facets.langs || [])) {{
+      if (item.code === 'missing') continue;
+      lHtml += '<option value="' + esc(item.code) + '">' + esc(item.label) + ' (' + item.count + ')</option>';
+    }}
+    lSel.innerHTML = lHtml;
+    lSel.value = lPrev;
   }}
 
   function catBadge(cat, detail, disguised, highIntent, reasons, disguisedReasons) {{
@@ -2083,8 +2606,10 @@ def render_live_ui_html(
       out += '<span class="tag t-intent"' + tip + '>🔥 高意向</span>';
     }}
     if (disguised) {{
-      const dTxt = (disguisedReasons && disguisedReasons.length) ? disguisedReasons.join(' + ') : '机房/代理疑似伪装';
-      out += '<span class="tag t-warn">⚠️ ' + esc(dTxt) + '</span>';
+      const dList = (disguisedReasons && disguisedReasons.length) ? disguisedReasons : ['机房/代理疑似伪装'];
+      for (const dr of dList) {{
+        out += '<span class="tag t-warn">⚠️ ' + esc(dr) + '</span>';
+      }}
     }}
     if (highIntent && reasons && reasons.length) {{
       out += '<div class="muted">' + esc(reasons.slice(0, 2).join(' · ')) + '</div>';
@@ -2147,15 +2672,138 @@ def render_live_ui_html(
     return '<div><strong>' + icon + '</strong></div><div class="muted">' + esc(os) + ' · ' + esc(browser) + '</div>';
   }}
 
+  function renderPager(p) {{
+    const bar = $('pager-bar');
+    if (state.view !== 'sessions' || !p) {{
+      bar.style.display = 'none';
+      return;
+    }}
+    bar.style.display = 'flex';
+    const filterNote = p.filtered_sessions !== p.total_sessions
+      ? ('（筛选命中 ' + p.filtered_sessions + ' 位 / 本类共 ' + p.total_sessions + ' 位）')
+      : ('（全窗口共 ' + p.total_sessions + ' 位访客）');
+    $('pager-info').textContent = '第 ' + p.page + ' / ' + p.total_pages + ' 页 ' + filterNote;
+    $('page-size-select').value = String(p.page_size);
+    $('prev-page-btn').disabled = !p.has_prev;
+    $('next-page-btn').disabled = !p.has_next;
+  }}
+
+  function renderTrendsSvg(rows) {{
+    if (!rows || !rows.length) return '';
+    const W = 920, H = 240, padL = 48, padR = 20, padT = 18, padB = 34;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const maxUv = Math.max(1, ...rows.map(r => Number(r.human_uv) || 0));
+    const maxHi = Math.max(1, ...rows.map(r => Number(r.high_intent_ips) || 0));
+    const n = rows.length;
+    const xAt = i => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
+    const yUv = v => padT + plotH - ((v / maxUv) * plotH);
+    const barW = Math.max(4, Math.min(18, (plotW / Math.max(n, 1)) * 0.45));
+
+    let grid = '';
+    for (let k = 0; k <= 4; k++) {{
+      const gy = padT + (plotH * k / 4);
+      const val = Math.round(maxUv * (1 - k / 4));
+      grid += '<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="#E2E8F0" stroke-dasharray="3,3"/>';
+      grid += '<text x="' + (padL - 6) + '" y="' + (gy + 4).toFixed(1) + '" text-anchor="end" font-size="11" fill="#64748B">' + val + '</text>';
+    }}
+
+    const uvPts = rows.map((r, i) => xAt(i).toFixed(1) + ',' + yUv(Number(r.human_uv) || 0).toFixed(1));
+    const areaPath = 'M ' + xAt(0).toFixed(1) + ',' + (padT + plotH) + ' L ' + uvPts.join(' L ') + ' L ' + xAt(n - 1).toFixed(1) + ',' + (padT + plotH) + ' Z';
+    let bars = '';
+    let xLabels = '';
+    const step = Math.max(1, Math.ceil(n / 8));
+    rows.forEach((r, i) => {{
+      const cx = xAt(i);
+      const hi = Number(r.high_intent_ips) || 0;
+      const bh = (hi / Math.max(maxUv, maxHi)) * plotH;
+      if (bh > 0.5) {{
+        bars += '<rect x="' + (cx - barW / 2).toFixed(1) + '" y="' + (padT + plotH - bh).toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="2" fill="#F59E0B" opacity="0.85"><title>' + esc(r.date) + ': 真人 UV ' + r.human_uv + ', 高意向 ' + hi + '</title></rect>';
+      }}
+      if (i % step === 0 || i === n - 1) {{
+        xLabels += '<text x="' + cx.toFixed(1) + '" y="' + (H - 10) + '" text-anchor="middle" font-size="11" fill="#64748B">' + esc((r.date || '').slice(5)) + '</text>';
+      }}
+    }});
+    const dots = rows.map((r, i) => '<circle cx="' + xAt(i).toFixed(1) + '" cy="' + yUv(Number(r.human_uv) || 0).toFixed(1) + '" r="3" fill="#0F766E"><title>' + esc(r.date) + ': 真人 UV ' + r.human_uv + ' / PV ' + r.human_pv + ' / 高意向 ' + r.high_intent_ips + '</title></circle>').join('');
+
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;max-width:920px;height:auto;display:block;" role="img" aria-label="每日真人访客与高意向买家趋势图">' +
+      grid +
+      '<path d="' + areaPath + '" fill="rgba(15,118,110,0.12)"/>' +
+      bars +
+      '<polyline fill="none" stroke="#0F766E" stroke-width="2.2" points="' + uvPts.join(' ') + '"/>' +
+      dots + xLabels + '</svg>';
+  }}
+
+  function renderTrends(td) {{
+    const container = $('table-container');
+    $('pager-bar').style.display = 'none';
+    const scopeLabel = state.trendsScope === 'all' ? '全站合计' : state.site;
+    const controls =
+      '<div class="trends-head">' +
+        '<div><strong>📈 长期每日流量归档（' + esc(scopeLabel) + ' · 最近 ' + state.trendsDays + ' 天）</strong></div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+          '<button class="btn-sm' + (state.trendsScope === 'site' ? ' red' : '') + '" data-trends-scope="site">当前站点</button>' +
+          '<button class="btn-sm' + (state.trendsScope === 'all' ? ' red' : '') + '" data-trends-scope="all">全站合计</button>' +
+          '<button class="btn-sm' + (state.trendsDays === 30 ? ' red' : '') + '" data-trends-days="30">30 天</button>' +
+          '<button class="btn-sm' + (state.trendsDays === 90 ? ' red' : '') + '" data-trends-days="90">90 天</button>' +
+          '<button class="btn-sm' + (state.trendsDays === 365 ? ' red' : '') + '" data-trends-days="365">365 天</button>' +
+        '</div>' +
+      '</div>';
+
+    if (!td || !td.rows || !td.rows.length) {{
+      container.innerHTML = '<div class="trends-wrap">' + controls +
+        '<div style="padding:28px;text-align:center;color:#64748B;">暂无长期归档数据，等待下次定时任务执行 multi_site_dashboard.py 自动回填过去 30 天历史数据。</div></div>';
+      return;
+    }}
+    const s = td.summary || {{}};
+    const kpis =
+      '<div class="trends-kpis">' +
+        '<div class="trends-kpi"><div class="k-lbl">区间真人 UV 合计</div><div class="k-val" style="color:var(--green);">' + esc(s.total_human_uv) + '</div></div>' +
+        '<div class="trends-kpi"><div class="k-lbl">区间真人 PV 合计</div><div class="k-val">' + esc(s.total_human_pv) + '</div></div>' +
+        '<div class="trends-kpi"><div class="k-lbl">🔥 高意向买家 IP</div><div class="k-val" style="color:#D97706;">' + esc(s.total_high_intent) + '</div></div>' +
+        '<div class="trends-kpi"><div class="k-lbl">🤖 AI 助手引荐访问</div><div class="k-val" style="color:var(--blue);">' + esc(s.total_ai_referrals) + '</div></div>' +
+      '</div>';
+    const chartBox =
+      '<div class="trends-svg-box">' +
+        '<div class="trends-legend"><span><span class="lg-dot" style="background:#0F766E;"></span>每日真人 UV</span><span><span class="lg-dot" style="background:#F59E0B;"></span>高意向买家 IP</span></div>' +
+        renderTrendsSvg(td.rows) +
+      '</div>';
+
+    const descRows = [...td.rows].reverse();
+    let tbl = '<div class="table-wrap"><table class="live-tbl"><thead><tr><th>日期 (UTC+8)</th><th>真人 UV</th><th>真人 PV</th><th>🔥 高意向 IP</th><th>AI 引荐</th><th>搜索/AI 爬虫</th><th>恶意扫描</th><th>真 5xx</th><th>Top 国家</th></tr></thead><tbody>';
+    for (const r of descRows) {{
+      const tcStr = Array.isArray(r.top_countries)
+        ? r.top_countries.map(c => Array.isArray(c) ? (c[0] + '(' + c[1] + ')') : String(c)).join(', ')
+        : (r.top_countries || '-');
+      tbl += '<tr class="visitor-row">' +
+        '<td class="mono" data-label="日期"><strong>' + esc(r.date) + '</strong></td>' +
+        '<td class="mono" data-label="真人 UV">' + esc(r.human_uv) + '</td>' +
+        '<td class="mono" data-label="真人 PV">' + esc(r.human_pv) + '</td>' +
+        '<td class="mono" data-label="高意向 IP"><strong>' + esc(r.high_intent_ips) + '</strong></td>' +
+        '<td class="mono" data-label="AI 引荐">' + esc(r.ai_referrals) + '</td>' +
+        '<td class="mono" data-label="搜索/AI 爬虫">' + esc(r.official_bots) + '</td>' +
+        '<td class="mono" data-label="恶意扫描">' + esc(r.scanners) + '</td>' +
+        '<td class="mono" data-label="真 5xx">' + esc(r.real_5xx) + '</td>' +
+        '<td class="muted" data-label="Top 国家">' + esc(tcStr || '-') + '</td>' +
+        '</tr>';
+    }}
+    tbl += '</tbody></table></div>';
+    container.innerHTML = '<div class="trends-wrap">' + controls + kpis + chartBox + tbl + '</div>';
+  }}
+
   function renderTable(data) {{
+    if (state.view === 'trends') {{
+      renderTrends(state.lastTrends);
+      return;
+    }}
     const container = $('table-container');
     if (state.view === 'sessions') {{
+      renderPager(data.pagination);
       const rows = data.sessions || [];
       if (!rows.length) {{
-        container.innerHTML = '<div style="padding:36px;text-align:center;color:#64748B;">当前窗口与筛选条件下暂无访客记录，可切换时间范围（如「最近 2 小时」或「过去 24 小时」）。</div>';
+        container.innerHTML = '<div style="padding:36px;text-align:center;color:#64748B;">当前条件暂无访客，可放宽筛选条件或切换「最近 2 小时」「过去 24 小时」。</div>';
         return;
       }}
-      let h = '<table class="live-tbl"><thead><tr><th>最近活跃</th><th>访客类型</th><th>IP / 归属地 / 当地时间</th><th>IP 体检（干净度 / 机房 / 广播）</th><th>设备 / 浏览器语言</th><th>来源 / 最近访问页</th><th class="actions-col">操作</th></tr></thead><tbody>';
+      let h = '<table class="live-tbl"><thead><tr><th class="col-time">最近活跃</th><th class="col-type">访客类型</th><th class="col-ip">IP / 归属地 / 当地时间</th><th class="col-intel">IP 体检（干净度 / 机房 / 广播）</th><th class="col-dev">设备 / 浏览器语言</th><th class="path-cell">来源 / 最近访问页</th><th class="actions-col">操作</th></tr></thead><tbody>';
       for (const s of rows) {{
         const key = s.ip + '|' + s.category;
         const intel = s.intel || {{}};
@@ -2174,15 +2822,15 @@ def render_live_ui_html(
           '</div></td></tr>'
         ) : '';
         const copyBtn = (s.category === 'scanner' || s.disguised_warning || intel.clean_level === 'risk')
-          ? '<button class="btn-sm" data-copy-block="' + esc(s.ip) + '" title="复制只读封禁规则（CF表达式与Nginx deny）">复制封禁</button>'
+          ? '<button class="btn-sm" data-copy-block="' + esc(s.ip) + '" title="复制只读封禁规则（CF表达式与Nginx deny）">封禁</button>'
           : '';
 
         h += '<tr class="visitor-row' + (isOpen ? ' has-trail' : '') + '">' +
-          '<td class="mono" data-label="最近活跃" style="white-space:nowrap;"><strong>' + esc(s.last_time) + '</strong><div class="muted">' + s.hits + ' 次 · ' + statusBadge(s.latest_status || 200) + '</div></td>' +
-          '<td data-label="访客类型">' + catBadge(s.category, s.category_detail, s.disguised_warning, s.high_intent, s.intent_reasons, s.disguised_reasons) + '</td>' +
-          '<td data-label="IP / 归属地 / 当地时间"><div class="mono"><strong>' + esc(s.ip) + '</strong></div><div class="muted">' + esc(loc) + '</div>' + localTimeHtml(s.local_time) + '</td>' +
-          '<td data-label="IP 体检">' + intelBadges(intel) + '</td>' +
-          '<td data-label="设备 / 浏览器语言">' + deviceText(s.device, s.os, s.browser) + localeHtml(s.lang, s.locale_check, s.sec_fetch_mode) + '</td>' +
+          '<td class="mono col-time" data-label="最近活跃"><strong>' + esc(s.last_time) + '</strong><div class="muted">' + s.hits + ' 次 · ' + statusBadge(s.latest_status || 200) + '</div></td>' +
+          '<td class="col-type" data-label="访客类型">' + catBadge(s.category, s.category_detail, s.disguised_warning, s.high_intent, s.intent_reasons, s.disguised_reasons) + '</td>' +
+          '<td class="col-ip" data-label="IP / 归属地 / 当地时间"><div class="mono"><strong>' + esc(s.ip) + '</strong></div><div class="muted">' + esc(loc) + '</div>' + localTimeHtml(s.local_time) + '</td>' +
+          '<td class="col-intel" data-label="IP 体检">' + intelBadges(intel) + '</td>' +
+          '<td class="col-dev" data-label="设备 / 浏览器语言">' + deviceText(s.device, s.os, s.browser) + localeHtml(s.lang, s.locale_check, s.sec_fetch_mode) + '</td>' +
           '<td class="path-cell" data-label="来源 / 最近访问页"><div class="muted">' + esc(s.source) + '</div><div class="mono path-url">' + esc(s.latest_path) + '</div></td>' +
           '<td class="actions-col"><div class="action-btns">' +
             '<button class="btn-sm" data-trail-key="' + esc(key) + '">' + (isOpen ? '收起' : '轨迹') + '</button>' +
@@ -2194,6 +2842,7 @@ def render_live_ui_html(
       h += '</tbody></table>';
       container.innerHTML = h;
     }} else {{
+      $('pager-bar').style.display = 'none';
       const rows = data.events || [];
       if (!rows.length) {{
         container.innerHTML = '<div style="padding:36px;text-align:center;color:#64748B;">当前条件下暂无请求流水。</div>';
@@ -2219,14 +2868,37 @@ def render_live_ui_html(
   }}
 
   const API_BASE = location.origin + '/live/api/';
+  let liveInFlight = false;
+  let liveAbort = null;
+  let pollTick = 0;
 
-  async function fetchLive() {{
+  async function fetchTrends() {{
+    if (liveAbort) {{ try {{ liveAbort.abort(); }} catch (_e) {{}} }}
     try {{
-      const url = API_BASE + 'live?site=' + encodeURIComponent(state.site) + '&window=' + encodeURIComponent(state.win) + '&category=' + encodeURIComponent(state.cat);
+      const targetSite = state.trendsScope === 'all' ? 'all' : state.site;
+      const url = API_BASE + 'trends?site=' + encodeURIComponent(targetSite) + '&days=' + encodeURIComponent(String(state.trendsDays));
       const res = await fetch(url, {{ cache: 'no-store', credentials: 'same-origin' }});
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      state.lastTrends = await res.json();
+      if (state.view === 'trends') renderTrends(state.lastTrends);
+    }} catch (err) {{
+      $('table-container').innerHTML = '<div style="padding:28px;text-align:center;color:#B91C1C;">长期趋势读取失败：' + esc(err.message) + '</div>';
+    }}
+  }}
+
+  async function fetchLive(isManual) {{
+    if (!isManual && liveInFlight) return;
+    if (isManual && liveAbort) {{ try {{ liveAbort.abort(); }} catch (_e) {{}} }}
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    liveAbort = ctrl;
+    liveInFlight = true;
+    try {{
+      const url = API_BASE + 'live?' + buildFilterQuery(true);
+      const res = await fetch(url, {{ cache: 'no-store', credentials: 'same-origin', signal: ctrl ? ctrl.signal : undefined }});
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
       state.lastData = data;
+      if (data.pagination && data.pagination.page) state.page = data.pagination.page;
       $('updated-at').textContent = '更新：' + data.updated + ' · 扫尾 ' + data.scanned_mb + ' MB';
       const c = data.counts;
       $('c-human').textContent = c.human_ips + ' IP / ' + c.human_hits + ' PV';
@@ -2234,17 +2906,24 @@ def render_live_ui_html(
       $('c-bot').textContent = c.other_bot_ips + ' IP / ' + c.other_bot_hits + ' 次';
       $('c-scanner').textContent = c.scanner_ips + ' IP / ' + c.scanner_hits + ' 次';
       $('tab-high-intent').textContent = '🔥 高意向买家 (' + (c.high_intent_ips || 0) + ')';
+      syncFacets(data.facets);
 
       const tw = $('trunc-warn');
       if (data.truncated) {{
         tw.style.display = 'block';
-        tw.textContent = '⚠️ 当前站点「' + data.window_label + '」日志超出 32 MB 尾读安全上限，仅展示最近 ' + data.scanned_mb + ' MB；完整汇总请看 GoAccess 报表。';
+        tw.textContent = '⚠️ 当前站点「' + data.window_label + '」日志超出 ' + (data.max_tail_mb || 32) + ' MB 尾读安全上限，仅展示最近 ' + data.scanned_mb + ' MB；完整汇总请看 GoAccess 报表。';
       }} else {{
         tw.style.display = 'none';
       }}
-      renderTable(data);
+      if (state.view !== 'trends') renderTable(data);
     }} catch (err) {{
+      if (err && err.name === 'AbortError') return;
       $('updated-at').textContent = '刷新异常：' + err.message;
+    }} finally {{
+      if (liveAbort === ctrl) {{
+        liveAbort = null;
+        liveInFlight = false;
+      }}
     }}
   }}
 
@@ -2349,19 +3028,71 @@ def render_live_ui_html(
       copyBlockSnippet(copyBtn.getAttribute('data-copy-block'), copyBtn);
       return;
     }}
+    const tsBtn = ev.target.closest('[data-trends-scope]');
+    if (tsBtn) {{
+      state.trendsScope = tsBtn.getAttribute('data-trends-scope');
+      fetchTrends();
+      return;
+    }}
+    const tdBtn = ev.target.closest('[data-trends-days]');
+    if (tdBtn) {{
+      state.trendsDays = Number(tdBtn.getAttribute('data-trends-days')) || 90;
+      fetchTrends();
+      return;
+    }}
     if (ev.target.closest('[data-close-manual]')) {{
       $('manual-res').style.display = 'none';
     }}
   }});
 
-  siteSel.addEventListener('change', () => {{ state.site = siteSel.value; state.expanded.clear(); syncLinks(); fetchLive(); }});
-  qa('[data-win]').forEach(b => b.addEventListener('click', () => {{ state.win = b.dataset.win; syncLinks(); fetchLive(); }}));
-  qa('[data-cat-tab]').forEach(b => b.addEventListener('click', () => {{ state.cat = b.dataset.catTab; syncLinks(); fetchLive(); }}));
-  qa('.stat-card').forEach(c => c.addEventListener('click', () => {{
+  siteSel.addEventListener('change', () => {{
+    state.site = siteSel.value; state.page = 1; state.expanded.clear(); syncLinks(); fetchLive(true);
+    if (state.view === 'trends') fetchTrends();
+  }});
+  document.querySelectorAll('[data-win]').forEach(b => b.addEventListener('click', () => {{ state.win = b.dataset.win; state.page = 1; syncLinks(); fetchLive(true); }}));
+  document.querySelectorAll('[data-cat-tab]').forEach(b => b.addEventListener('click', () => {{ state.cat = b.dataset.catTab; state.page = 1; syncLinks(); fetchLive(true); }}));
+  document.querySelectorAll('.stat-card').forEach(c => c.addEventListener('click', () => {{
     state.cat = (state.cat === c.dataset.cat) ? 'all' : c.dataset.cat;
-    syncLinks(); fetchLive();
+    state.page = 1;
+    syncLinks(); fetchLive(true);
   }}));
-  qa('[data-view]').forEach(b => b.addEventListener('click', () => {{ state.view = b.dataset.view; syncLinks(); if (state.lastData) renderTable(state.lastData); }}));
+  document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => {{
+    state.view = b.dataset.view;
+    syncLinks();
+    if (state.view === 'trends') {{ fetchTrends(); }}
+    else if (state.lastData) {{ renderTable(state.lastData); }}
+  }}));
+
+  $('sort-select').addEventListener('change', () => {{ state.sort = $('sort-select').value; state.page = 1; fetchLive(true); }});
+  $('country-select').addEventListener('change', () => {{ state.country = $('country-select').value; state.page = 1; fetchLive(true); }});
+  $('lang-select').addEventListener('change', () => {{ state.lang = $('lang-select').value; state.page = 1; fetchLive(true); }});
+  $('channel-select').addEventListener('change', () => {{ state.channel = $('channel-select').value; state.page = 1; fetchLive(true); }});
+  $('hide-disguised').addEventListener('change', () => {{ state.hideDisguised = $('hide-disguised').checked; state.page = 1; fetchLive(true); }});
+
+  let qTimer = null;
+  $('filter-q').addEventListener('input', () => {{
+    clearTimeout(qTimer);
+    qTimer = setTimeout(() => {{ state.q = $('filter-q').value.trim(); state.page = 1; fetchLive(true); }}, 280);
+  }});
+  $('reset-filters').addEventListener('click', () => {{
+    state.sort = 'recent'; state.country = ''; state.lang = ''; state.channel = ''; state.q = ''; state.hideDisguised = false; state.page = 1;
+    $('sort-select').value = 'recent'; $('country-select').value = ''; $('lang-select').value = ''; $('channel-select').value = '';
+    $('filter-q').value = ''; $('hide-disguised').checked = false;
+    fetchLive(true);
+  }});
+  $('export-csv-btn').addEventListener('click', () => {{
+    window.location.href = API_BASE + 'export.csv?' + buildFilterQuery(false);
+  }});
+  $('page-size-select').addEventListener('change', () => {{
+    state.pageSize = Number($('page-size-select').value) || 50; state.page = 1; fetchLive(true);
+  }});
+  $('prev-page-btn').addEventListener('click', () => {{
+    if (state.page > 1) {{ state.page -= 1; fetchLive(true); }}
+  }});
+  $('next-page-btn').addEventListener('click', () => {{
+    const tp = state.lastData && state.lastData.pagination ? state.lastData.pagination.total_pages : 1;
+    if (state.page < tp) {{ state.page += 1; fetchLive(true); }}
+  }});
 
   const autoBtn = $('auto-btn');
   autoBtn.addEventListener('click', () => {{
@@ -2377,8 +3108,13 @@ def render_live_ui_html(
   }});
 
   syncLinks();
-  fetchLive();
-  setInterval(() => {{ if (state.auto) fetchLive(); }}, 5000);
+  fetchLive(true);
+  setInterval(() => {{
+    pollTick += 1;
+    if (!state.auto || state.view === 'trends') return;
+    if (state.win === '24h' && (pollTick % 3 !== 0)) return;
+    fetchLive(false);
+  }}, 5000);
 }})();
 </script>
 </body>
@@ -2421,17 +3157,60 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 def create_handler(
     log_dir: str,
     intel_svc: IpIntelService,
-    sites: list[dict[str, str]],
+    sites: list[dict[str, Any]],
     portal_domain: str = "analytics.example.com",
     internal_ips: set[str] | None = None,
+    trends_db: str = DEFAULT_TRENDS_DB,
 ) -> type[BaseHTTPRequestHandler]:
     allowed_domains = {s["domain"] for s in sites}
     ui_html_bytes = render_live_ui_html(sites, portal_domain=portal_domain).encode("utf-8")
     ui_html_gzip = gzip.compress(ui_html_bytes, compresslevel=6)
 
-    # Short-lived response micro-cache keyed by (domain, window, cat) -> (cached_at, sig, gz_json)
+    snap_cache_lock = threading.Lock()
+    snap_cache: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+    snap_key_locks: dict[tuple[str, str, str], threading.Lock] = {}
+    SNAP_CACHE_MAX = 4
+
+    def _get_snapshot(domain: str, window_key: str, cat: str, auto_deep_check: bool = True) -> dict[str, Any]:
+        skey = (domain, window_key, cat)
+        ttl = 20.0 if window_key == "24h" else 4.0
+        now = time.monotonic()
+        with snap_cache_lock:
+            hit = snap_cache.get(skey)
+            if hit is not None and (now - hit[0]) <= ttl:
+                snap_cache.move_to_end(skey)
+                return hit[1]
+            klock = snap_key_locks.get(skey)
+            if klock is None:
+                klock = threading.Lock()
+                snap_key_locks[skey] = klock
+
+        with klock:
+            now2 = time.monotonic()
+            with snap_cache_lock:
+                hit2 = snap_cache.get(skey)
+                if hit2 is not None and (now2 - hit2[0]) <= ttl:
+                    snap_cache.move_to_end(skey)
+                    return hit2[1]
+            snap = build_live_snapshot(
+                domain=domain,
+                window_key=window_key,
+                category_filter=cat,
+                log_dir=log_dir,
+                intel_svc=intel_svc,
+                auto_deep_check=auto_deep_check,
+                internal_ips=internal_ips,
+                sites=sites,
+            )
+            with snap_cache_lock:
+                snap_cache[skey] = (time.monotonic(), snap)
+                snap_cache.move_to_end(skey)
+                while len(snap_cache) > SNAP_CACHE_MAX:
+                    snap_cache.popitem(last=False)
+            return snap
+
     live_cache_lock = threading.Lock()
-    live_cache: dict[tuple[str, str, str], tuple[float, tuple[int, int, int], bytes]] = {}
+    live_cache: dict[tuple[Any, ...], tuple[float, tuple[int, int, int], bytes]] = {}
 
     def _log_signature(domain: str) -> tuple[int, int, int]:
         p = os.path.join(log_dir, f"{domain}.log")
@@ -2441,9 +3220,56 @@ def create_handler(
         except OSError:
             return (0, 0, intel_svc.version)
 
+    def _parse_live_qs(qs: dict[str, list[str]]) -> tuple[dict[str, Any] | None, str]:
+        domain = (qs.get("site", [sites[0]["domain"]])[0]).strip()
+        if domain not in allowed_domains:
+            return (None, "Unknown site domain")
+        window_key = (qs.get("window", ["30m"])[0]).strip()
+        if window_key == "today":
+            window_key = "24h"
+        if window_key not in ("5m", "30m", "2h", "24h"):
+            window_key = "30m"
+        cat = (qs.get("category", ["all"])[0]).strip()
+        if cat not in ("all", "human", "high_intent", "official_bot", "other_bot", "scanner"):
+            cat = "all"
+        sort_by = (qs.get("sort", ["recent"])[0]).strip()
+        if sort_by not in ("recent", "pv", "intent"):
+            sort_by = "recent"
+        try:
+            page = max(1, int((qs.get("page", ["1"])[0]).strip()))
+        except ValueError:
+            page = 1
+        try:
+            page_size = int((qs.get("page_size", [str(DEFAULT_PAGE_SIZE)])[0]).strip())
+        except ValueError:
+            page_size = DEFAULT_PAGE_SIZE
+        if page_size not in ALLOWED_PAGE_SIZES:
+            page_size = DEFAULT_PAGE_SIZE
+        country_filter = (qs.get("country", [""])[0]).strip()[:64]
+        lang_filter = (qs.get("lang", [""])[0]).strip()[:32]
+        channel_filter = (qs.get("channel", [""])[0]).strip()[:48]
+        q_filter = (qs.get("q", [""])[0]).strip()[:120]
+        hide_disguised = (qs.get("hide_disguised", ["0"])[0]).strip() in ("1", "true", "yes")
+        return (
+            {
+                "domain": domain,
+                "window_key": window_key,
+                "cat": cat,
+                "sort_by": sort_by,
+                "page": page,
+                "page_size": page_size,
+                "country_filter": country_filter,
+                "lang_filter": lang_filter,
+                "channel_filter": channel_filter,
+                "q_filter": q_filter,
+                "hide_disguised": hide_disguised,
+            },
+            "",
+        )
+
     class LiveHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
-            return  # quiet stdout; systemd journal captures errors
+            return
 
         def _accepts_gzip(self) -> bool:
             ae = (self.headers.get("Accept-Encoding") or "").lower()
@@ -2455,6 +3281,7 @@ def create_handler(
             content_type: str,
             body: bytes,
             precompressed_gz: bytes | None = None,
+            extra_headers: dict[str, str] | None = None,
         ) -> None:
             use_gz = self._accepts_gzip() and (precompressed_gz is not None or len(body) >= 512)
             if use_gz:
@@ -2470,6 +3297,9 @@ def create_handler(
                     self.send_header("Vary", "Accept-Encoding")
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(payload)
             except (BrokenPipeError, ConnectionResetError):
@@ -2484,7 +3314,6 @@ def create_handler(
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
-            # Strip optional /live prefix when proxied
             if path.startswith("/live"):
                 path = path[5:] or "/"
 
@@ -2497,21 +3326,25 @@ def create_handler(
                 return
 
             if path == "/api/live":
-                domain = (qs.get("site", [sites[0]["domain"]])[0]).strip()
-                if domain not in allowed_domains:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unknown site domain"})
+                qparams, err = _parse_live_qs(qs)
+                if qparams is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": err})
                     return
-                window_key = (qs.get("window", ["30m"])[0]).strip()
-                if window_key == "today":
-                    window_key = "24h"
-                if window_key not in ("5m", "30m", "2h", "24h"):
-                    window_key = "30m"
-                cat = (qs.get("category", ["all"])[0]).strip()
-                if cat not in ("all", "human", "high_intent", "official_bot", "other_bot", "scanner"):
-                    cat = "all"
 
-                ckey = (domain, window_key, cat)
-                sig = _log_signature(domain)
+                ckey = (
+                    qparams["domain"],
+                    qparams["window_key"],
+                    qparams["cat"],
+                    qparams["sort_by"],
+                    qparams["page"],
+                    qparams["page_size"],
+                    qparams["country_filter"],
+                    qparams["lang_filter"],
+                    qparams["channel_filter"],
+                    qparams["q_filter"],
+                    qparams["hide_disguised"],
+                )
+                sig = _log_signature(qparams["domain"])
                 now = time.monotonic()
                 with live_cache_lock:
                     cached = live_cache.get(ckey)
@@ -2519,24 +3352,91 @@ def create_handler(
                         self._send(HTTPStatus.OK, "application/json; charset=utf-8", b"", precompressed_gz=cached[2])
                         return
 
-                with _LOG_SCAN_SEM:
-                    payload = query_live_data(
-                        domain=domain,
-                        window_key=window_key,
-                        category_filter=cat,
-                        log_dir=log_dir,
-                        intel_svc=intel_svc,
-                        auto_deep_check=True,
-                        internal_ips=internal_ips,
-                    )
+                snap = _get_snapshot(qparams["domain"], qparams["window_key"], qparams["cat"], auto_deep_check=True)
+                payload = slice_live_snapshot(
+                    snap,
+                    page=qparams["page"],
+                    page_size=qparams["page_size"],
+                    sort_by=qparams["sort_by"],
+                    country_filter=qparams["country_filter"],
+                    lang_filter=qparams["lang_filter"],
+                    channel_filter=qparams["channel_filter"],
+                    q_filter=qparams["q_filter"],
+                    hide_disguised=qparams["hide_disguised"],
+                )
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 gz = gzip.compress(raw, compresslevel=5)
                 with live_cache_lock:
                     live_cache[ckey] = (time.monotonic(), sig, gz)
-                    if len(live_cache) > 24:
+                    if len(live_cache) > LIVE_MICRO_CACHE_MAX_ENTRIES:
                         oldest = min(live_cache.items(), key=lambda kv: kv[1][0])[0]
                         live_cache.pop(oldest, None)
                 self._send(HTTPStatus.OK, "application/json; charset=utf-8", raw, precompressed_gz=gz)
+                return
+
+            if path == "/api/export.csv":
+                qparams, err = _parse_live_qs(qs)
+                if qparams is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": err})
+                    return
+                snap = _get_snapshot(qparams["domain"], qparams["window_key"], qparams["cat"], auto_deep_check=False)
+                payload = slice_live_snapshot(
+                    snap,
+                    sort_by=qparams["sort_by"],
+                    country_filter=qparams["country_filter"],
+                    lang_filter=qparams["lang_filter"],
+                    channel_filter=qparams["channel_filter"],
+                    q_filter=qparams["q_filter"],
+                    hide_disguised=qparams["hide_disguised"],
+                    return_all_sessions=True,
+                )
+                csv_bytes = export_sessions_csv(payload)
+                safe_dom = re.sub(r"[^A-Za-z0-9._-]", "_", qparams["domain"])
+                stamp = dt.datetime.now(rep.BJT).strftime("%Y%m%d-%H%M")
+                fname = f"{safe_dom}-{qparams['window_key']}-{qparams['cat']}-{stamp}.csv"
+                self._send(
+                    HTTPStatus.OK,
+                    "text/csv; charset=utf-8",
+                    csv_bytes,
+                    extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+                )
+                return
+
+            if path == "/api/trends":
+                req_site = (qs.get("site", [sites[0]["domain"]])[0]).strip()
+                if req_site != "all" and req_site not in allowed_domains:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unknown site domain"})
+                    return
+                try:
+                    days = int((qs.get("days", ["90"])[0]).strip())
+                except ValueError:
+                    days = 90
+                days = max(7, min(365, days))
+                rows = msd.query_daily_site_stats(trends_db, domain=req_site, days=days)
+                total_uv = sum(int(r.get("human_uv") or 0) for r in rows)
+                total_pv = sum(int(r.get("human_pv") or 0) for r in rows)
+                total_hi = sum(int(r.get("high_intent_ips") or 0) for r in rows)
+                total_ai = sum(int(r.get("ai_referrals") or 0) for r in rows)
+                total_bots = sum(int(r.get("official_bots") or 0) for r in rows)
+                total_scanners = sum(int(r.get("scanners") or 0) for r in rows)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "domain": req_site,
+                        "days": days,
+                        "count": len(rows),
+                        "summary": {
+                            "total_human_uv": total_uv,
+                            "total_human_pv": total_pv,
+                            "total_high_intent": total_hi,
+                            "total_ai_referrals": total_ai,
+                            "total_official_bots": total_bots,
+                            "total_scanners": total_scanners,
+                            "avg_human_uv": round(total_uv / len(rows), 1) if rows else 0.0,
+                        },
+                        "rows": rows,
+                    },
+                )
                 return
 
             if path == "/api/ip-check":
@@ -2577,6 +3477,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--city-db", help="Offline DB-IP City MMDB path override.")
     p.add_argument("--asn-db", help="Offline DB-IP ASN MMDB path override.")
     p.add_argument("--cache-db", help="SQLite IP intel cache path override.")
+    p.add_argument("--trends-db", help="SQLite long-term daily trends DB path override (read-only).")
     return p
 
 
@@ -2595,6 +3496,7 @@ def main(argv: list[str] | None = None) -> int:
     city_db = args.city_db or paths["geoip_city_db"]
     asn_db = args.asn_db or paths["geoip_asn_db"]
     cache_db = args.cache_db or paths["cache_db"]
+    trends_db = args.trends_db or paths.get("trends_db", DEFAULT_TRENDS_DB)
 
     intel_svc = IpIntelService(city_db, asn_db, cache_db)
     handler_cls = create_handler(
@@ -2603,6 +3505,7 @@ def main(argv: list[str] | None = None) -> int:
         sites,
         portal_domain=portal_domain,
         internal_ips=internal_ips,
+        trends_db=trends_db,
     )
     server = BoundedThreadingHTTPServer((host, port), handler_cls)
     print(f"[OK] Live monitor listening on http://{host}:{port} ({len(sites)} sites)", flush=True)

@@ -5,6 +5,24 @@ All notable changes to **Nginx Traffic Pulse** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-10
+
+### Added & Changed
+- **Full-Window High-Intent Buyer Scanning (`src/live_monitor.py`)**:
+  - Removed the legacy 150-session pre-scoring cap so every human session across the entire `24h` window is scored and filtered without missing earlier high-intent buyers on busy sites. `counts.high_intent_ips` stays accurate regardless of which category tab is active.
+- **Server-Side Pagination, Multi-Dimensional Filtering & Sorting (`/live/api/live`)**:
+  - Added `page`, `page_size` (`50`/`100`/`200`), `sort` (`recent`/`pv`/`intent`), `country`, `lang` (including `exclude_zh` and `missing`), `channel`, `q` (IP/path/source/city/ASN/org search), and `hide_disguised=1` parameters, plus `pagination` metadata and dynamic `facets` (`countries`, `langs`) for instant UI dropdowns.
+- **One-Click Full-Window CSV Export (`GET /live/api/export.csv`)**:
+  - Reuses all active filter & sort parameters to export up to 20,000 filtered sessions in Excel-friendly UTF-8 with BOM (`\ufeff`), including spreadsheet formula-injection neutralization (`=`/`+`/`-`/`@`/`\t`/`\r`).
+- **Per-Site Product & Conversion Rules + Multilingual Locale Stripping (`src/traffic_report.py`, `src/multi_site_dashboard.py`, `src/config_loader.py`)**:
+  - Added `strip_locale_prefix()` (`/ru/product/...`, `/es/quote/` -> `/product/...`, `/quote/`) and configurable per-site `product_prefixes`, `conversion_keywords`, and `lead_alerts` flags via `config.json`.
+- **High-Intent Overseas Buyer Real-Time Alerts (`src/health_sentinel.py`)**:
+  - Reuses the existing 15-minute read-only tail scan (zero duplicate log reads) to detect high-confidence overseas buyers (clean non-DC/VPN/proxy/Tor IP, real browser headers, non-CN / non-`zh` browser, touched conversion path OR `>= 3` product pages) with 24-hour per-`(site, IP)` cooldown (`lead:<domain>:<ip>`), strict read-only SQLite URI access (`?mode=ro`) to `ip_intel_cache.db`, HTML email notifications, and optional SSRF-validated HTTPS `--lead-webhook` JSON push.
+- **Lightweight SQLite Long-Term Daily Trends Archive & Inline SVG Chart (`src/multi_site_dashboard.py`, `src/live_monitor.py`)**:
+  - Added dedicated `/var/lib/nginx-traffic-pulse/daily_trends.db` (`PRAGMA journal_mode=DELETE`, `0644`) populated automatically during `multi_site_dashboard.py`'s existing 30-day single-pass scan (auto-backfills 30 days on first run) and queried strictly read-only (`?mode=ro`) via `GET /live/api/trends?site=<domain|all>&days=30|90|365`, rendered with a zero-dependency inline SVG trend view (`📈 长期趋势`) in `/live/`.
+- **1280px Laptop 7-Column Layout Tightening (`src/live_monitor.py`)**:
+  - Tightened desktop table column widths and cell spacing so all 7 columns fit comfortably inside `1280×820` without sticky `.actions-col` overlap, while keeping `390×844` mobile cards responsive.
+
 ## [1.2.0] - 2026-12-10
 
 ### Added & Changed

@@ -1,3 +1,3 @@
-"""nginx-traffic-pulse: Zero-JS read-only Nginx multi-site analytics & IP intelligence suite."""
+"""Nginx Traffic Pulse — Read-only multi-site Nginx traffic analytics & IP intelligence suite."""
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"

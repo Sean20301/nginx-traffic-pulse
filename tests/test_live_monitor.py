@@ -729,8 +729,8 @@ class TestLiveMonitor(unittest.TestCase):
         html_doc = lm.render_live_ui_html(msd.DEFAULT_SITES)
         self.assertIn('data-win="24h">过去 24 小时</button>', html_doc)
         self.assertNotIn('data-win="today"', html_doc)
-        self.assertIn("min-width:210px; max-width:340px;", html_doc)
-        self.assertIn(".path-url { overflow-wrap:break-word; word-break:break-word; }", html_doc)
+        self.assertIn("min-width:170px; max-width:265px;", html_doc)
+        self.assertIn(".path-url { overflow-wrap:break-word; word-break:break-word; font-size:12px; }", html_doc)
         self.assertNotIn(".path-url { overflow-wrap:anywhere", html_doc)
         self.assertIn("white-space:normal; word-break:keep-all;", html_doc)
 
@@ -793,7 +793,7 @@ class TestLiveMonitor(unittest.TestCase):
         live_html = lm.render_live_ui_html(msd.DEFAULT_SITES, portal_domain="analytics.example.com")
         portal_html = msd.render_portal_index([], "2026-12-10 00:00", portal_domain="analytics.example.com")
         node_bin = shutil.which("node")
-        for html_doc, max_bytes in ((live_html, 19680), (portal_html, 501)):
+        for html_doc, max_bytes in ((live_html, 36000), (portal_html, 501)):
             m = re.search(r"<script[^>]*>(.*?)</script>", html_doc, re.S)
             self.assertIsNotNone(m)
             js_code = m.group(1)
@@ -807,6 +807,176 @@ class TestLiveMonitor(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                 finally:
                     os.unlink(js_path)
+
+    def test_v130_per_site_rules_and_multilingual_locale_stripping(self) -> None:
+        self.assertEqual(rep.strip_locale_prefix("/ru/product/camera-1/"), "/product/camera-1/")
+        self.assertEqual(rep.strip_locale_prefix("/zh-cn/quote/"), "/quote/")
+        pp, ck = msd.get_site_rules("example.com")
+        self.assertTrue(rep.is_product_content_path("/ru/product/camera-1/", prefixes=pp))
+        self.assertTrue(rep.is_high_intent_path("/es/contact-us/", keywords=ck))
+        pp_shop, _ck_shop = msd.get_site_rules("shop.example.com")
+        self.assertTrue(rep.is_product_content_path("/ar/catalog/item-1/", prefixes=pp_shop))
+
+    def test_v130_full_window_high_intent_pagination_filters_and_csv(self) -> None:
+        now_bjt = dt.datetime.now(rep.BJT).replace(microsecond=0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_db = os.path.join(tmpdir, "cache.db")
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=cache_db)
+            try:
+                early_ip = "203.0.113.1"
+                dc_ip = "203.0.113.2"
+                zh_ip = "203.0.113.3"
+                svc.save_cache(early_ip, {"ip": early_ip, "country_code": "RU", "country": "俄罗斯", "city": "Moscow", "is_datacenter": False, "deep_checked": True, "risk_score": 0, "rdap_country": "RU", "timezone": "Europe/Moscow"})
+                svc.save_cache(dc_ip, {"ip": dc_ip, "country_code": "US", "country": "美国", "city": "Ashburn", "is_datacenter": True, "deep_checked": True, "risk_score": 75, "org": "Amazon AWS"})
+                svc.save_cache(zh_ip, {"ip": zh_ip, "country_code": "CN", "country": "中国", "city": "Shenzhen", "is_datacenter": False, "deep_checked": True, "risk_score": 0})
+
+                log_path = os.path.join(tmpdir, "example.com.log")
+                with open(log_path, "w", encoding="utf-8") as fh:
+                    t0 = (now_bjt - dt.timedelta(hours=20)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+                    fh.write(f'{early_ip} - - [{t0}] "GET /ru/product/item-pro/ HTTP/2.0" 200 10000 "https://www.google.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "ru-RU,ru;q=0.9" "cross-site" "navigate"\n')
+                    fh.write(f'{early_ip} - - [{t0}] "GET /ru/quote/ HTTP/2.0" 200 10000 "https://example.com/ru/product/item-pro/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "ru-RU,ru;q=0.9" "same-origin" "navigate"\n')
+                    t1 = (now_bjt - dt.timedelta(hours=2)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+                    fh.write(f'{dc_ip} - - [{t1}] "GET /=CMD_PROBE HTTP/2.0" 200 5000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "en-US" "none" "navigate"\n')
+                    for k in range(5):
+                        tzh = (now_bjt - dt.timedelta(minutes=30 - k)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+                        fh.write(f'{zh_ip} - - [{tzh}] "GET /page-{k}/ HTTP/2.0" 200 8000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "zh-CN,zh;q=0.9" "none" "navigate"\n')
+                    for i in range(4, 166):
+                        ti = (now_bjt - dt.timedelta(seconds=200 - i)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+                        fh.write(f'198.51.100.{i % 250 + 1} - - [{ti}] "GET /blog/post-{i}/ HTTP/2.0" 200 4000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "en-US" "none" "navigate"\n')
+
+                res_hi = lm.query_live_data(
+                    "example.com", "24h", "high_intent", tmpdir, svc,
+                    auto_deep_check=False, now_bjt=now_bjt, sort_by="intent",
+                )
+                self.assertEqual(res_hi["counts"]["high_intent_ips"], 2)
+                self.assertEqual(res_hi["sessions"][0]["ip"], early_ip)
+                self.assertEqual({s["ip"] for s in res_hi["sessions"]}, {early_ip, zh_ip})
+
+                res_p1 = lm.query_live_data(
+                    "example.com", "24h", "all", tmpdir, svc,
+                    auto_deep_check=False, now_bjt=now_bjt, page=1, page_size=50, sort_by="pv",
+                )
+                self.assertEqual(len(res_p1["sessions"]), 50)
+                self.assertEqual(res_p1["sessions"][0]["ip"], zh_ip)
+                self.assertEqual(res_p1["pagination"]["total_sessions"], 165)
+                self.assertEqual(res_p1["pagination"]["total_pages"], 4)
+
+                res_no_zh = lm.query_live_data(
+                    "example.com", "24h", "all", tmpdir, svc,
+                    auto_deep_check=False, now_bjt=now_bjt, lang_filter="exclude_zh", hide_disguised=True,
+                    return_all_sessions=True,
+                )
+                ips_no_zh = {s["ip"] for s in res_no_zh["sessions"]}
+                self.assertNotIn(zh_ip, ips_no_zh)
+                self.assertNotIn(dc_ip, ips_no_zh)
+                self.assertIn(early_ip, ips_no_zh)
+
+                self.assertEqual(lm._csv_safe_cell("=SUM(1,1)"), "'=SUM(1,1)")
+                self.assertEqual(lm._csv_safe_cell("-"), "-")
+
+                handler_cls = lm.create_handler(tmpdir, svc, msd.DEFAULT_SITES, trends_db=os.path.join(tmpdir, "trends.db"))
+                srv = lm.BoundedThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/live/api/export.csv?site=example.com&window=24h&category=all", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        raw_csv = resp.read()
+                        self.assertTrue(raw_csv.startswith(b"\xef\xbb\xbf"))
+                        csv_text = raw_csv.decode("utf-8-sig")
+                        self.assertIn(early_ip, csv_text)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                svc.close()
+
+    def test_v130_daily_trends_sqlite_archive_and_http_api(self) -> None:
+        now_bjt = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=rep.BJT)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trends_db = os.path.join(tmpdir, "daily_trends.db")
+            log_path = os.path.join(tmpdir, "example.com.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write('198.51.100.10 - - [08/Dec/2026:10:00:00 +0800] "GET /products/p1/ HTTP/2.0" 200 5000 "https://chatgpt.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "en-US" "cross-site" "navigate"\n')
+                fh.write('198.51.100.10 - - [08/Dec/2026:10:01:00 +0800] "GET /quote/ HTTP/2.0" 200 5000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "en-US" "same-origin" "navigate"\n')
+                fh.write('198.51.100.11 - - [09/Dec/2026:11:00:00 +0800] "GET /products/p2/ HTTP/2.0" 200 5000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "ru-RU" "none" "navigate"\n')
+
+            geo = rep.GeoLookup(None)
+            res = msd.analyze_site_single_pass("example.com", log_path, now_bjt, set(rep.DEFAULT_INTERNAL_IPS), geo)
+            saved = msd.upsert_daily_site_stats(trends_db, res["daily_records"])
+            self.assertEqual(saved, 2)
+
+            conn = sqlite3.connect(trends_db)
+            try:
+                self.assertEqual(str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "delete")
+            finally:
+                conn.close()
+
+            rows = msd.query_daily_site_stats(trends_db, domain="example.com", days=30, ref_date_bjt=now_bjt.date())
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["high_intent_ips"], 1)
+
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir, "cache.db"))
+            handler_cls = lm.create_handler(tmpdir, svc, msd.DEFAULT_SITES, trends_db=trends_db)
+            srv = lm.BoundedThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/live/api/trends?site=all&days=30", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(payload["domain"], "all")
+                    self.assertGreaterEqual(payload["summary"]["total_high_intent"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                svc.close()
+
+    def test_v130_sentinel_overseas_lead_alerts_and_webhook(self) -> None:
+        now_bjt = dt.datetime(2026, 12, 10, 15, 0, 0, tzinfo=rep.BJT)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_db = os.path.join(tmpdir, "cache.db")
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=cache_db)
+            svc.save_cache("203.0.113.10", {"ip": "203.0.113.10", "country_code": "RU", "country": "俄罗斯", "city": "Moscow", "is_datacenter": False, "deep_checked": True, "risk_score": 0, "timezone": "Europe/Moscow"})
+            svc.save_cache("203.0.113.11", {"ip": "203.0.113.11", "country_code": "SA", "country": "沙特阿拉伯", "city": "Riyadh", "is_datacenter": False, "deep_checked": True, "risk_score": 0, "timezone": "Asia/Riyadh"})
+            svc.save_cache("203.0.113.12", {"ip": "203.0.113.12", "country_code": "US", "country": "美国", "city": "Ashburn", "is_datacenter": True, "deep_checked": True, "risk_score": 80, "org": "Amazon AWS"})
+            svc.save_cache("203.0.113.13", {"ip": "203.0.113.13", "country_code": "CN", "country": "中国", "city": "Shenzhen", "is_datacenter": False, "deep_checked": True, "risk_score": 0})
+            svc.save_cache("203.0.113.14", {"ip": "203.0.113.14", "country_code": "DE", "country": "德国", "city": "Berlin", "is_datacenter": False, "deep_checked": True, "risk_score": 0})
+            svc.close()
+
+            ts = (now_bjt - dt.timedelta(minutes=5)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+            log_path = os.path.join(tmpdir, "example.com.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(f'203.0.113.10 - - [{ts}] "GET /ru/quote/ HTTP/2.0" 200 12000 "https://www.google.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "ru-RU,ru;q=0.9" "cross-site" "navigate"\n')
+                for idx in (1, 2, 3):
+                    fh.write(f'203.0.113.11 - - [{ts}] "GET /products/model-{idx}/ HTTP/2.0" 200 12000 "https://www.google.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "ar-SA,ar;q=0.9" "same-origin" "navigate"\n')
+                fh.write(f'203.0.113.12 - - [{ts}] "GET /quote/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "en-US" "none" "navigate"\n')
+                fh.write(f'203.0.113.13 - - [{ts}] "GET /quote/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "en-US" "none" "navigate"\n')
+                fh.write(f'203.0.113.14 - - [{ts}] "GET /quote/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "zh-CN,zh;q=0.9" "none" "navigate"\n')
+                fh.write(f'203.0.113.15 - - [{ts}] "GET /quote/ HTTP/2.0" 200 12000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "-" "-" "-"\n')
+
+            os.utime(log_path, (now_bjt.timestamp(), now_bjt.timestamp()))
+            sites_sub = [s for s in msd.DEFAULT_SITES if s["domain"] == "example.com"]
+            findings, leads = sentinel.scan_sites_health_and_leads(
+                log_dir=tmpdir,
+                sites=sites_sub,
+                now_bjt=now_bjt,
+                collect_leads=True,
+                city_db="",
+                asn_db="",
+                cache_db=cache_db,
+            )
+            self.assertEqual(findings, [])
+            self.assertEqual({l["ip"] for l in leads}, {"203.0.113.10", "203.0.113.11"})
+
+            subj, body = sentinel.render_lead_alert_email(leads, now_bjt)
+            self.assertIn("高意向海外买家提醒", subj)
+            self.assertIn("203.0.113.10", body)
+
+            with self.assertRaises(ValueError):
+                sentinel.send_lead_webhook("http://hooks.example.com/leads", leads, now_bjt)
 
 
 if __name__ == "__main__":
