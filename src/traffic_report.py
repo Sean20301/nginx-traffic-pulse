@@ -49,10 +49,29 @@ else:
 
 BJT = dt.timezone(dt.timedelta(hours=8), name="UTC+8")
 
+
+def configure_timezone(offset_hours: float | int = 8) -> dt.timezone:
+    """Configure the active reporting timezone offset (default UTC+8) from config.json."""
+    global BJT
+    try:
+        hrs = float(offset_hours)
+    except (TypeError, ValueError):
+        hrs = 8.0
+    if not (-12.0 <= hrs <= 14.0):
+        hrs = 8.0
+    total_min = int(round(hrs * 60))
+    sign = "+" if total_min >= 0 else "-"
+    ah, am = divmod(abs(total_min), 60)
+    tz_name = f"UTC{sign}{ah}:{am:02d}" if am else f"UTC{sign}{ah}"
+    BJT = dt.timezone(dt.timedelta(minutes=total_min), name=tz_name)
+    return BJT
+
+
 DEFAULT_SITE_NAME = "Example Site"
 DEFAULT_LOG_PATH = "/var/log/nginx/example.com.log"
 DEFAULT_GEOIP_DB = "/opt/nginx-traffic-pulse/data/dbip-city-lite.mmdb"
 DEFAULT_ASN_DB = "/opt/nginx-traffic-pulse/data/dbip-asn-lite.mmdb"
+DEFAULT_IPINFO_LITE_DB = "/opt/nginx-traffic-pulse/data/ipinfo-lite.mmdb"
 FALLBACK_GEOIP_DB = ""
 DEFAULT_SMTP_FILE = "/etc/nginx-traffic-pulse/smtp.env"
 DEFAULT_REPORT_DIR = "/var/log/nginx-traffic-pulse/reports"
@@ -201,16 +220,15 @@ HIGH_INTENT_PATH_KEYWORDS: tuple[str, ...] = (
 )
 
 PRODUCT_CONTENT_PREFIXES: tuple[str, ...] = (
-    "/vehicles/",
-    "/markets/",
-    "/model-lists/",
-    "/brands/",
     "/products/",
     "/product/",
     "/solutions/",
     "/cases/",
-    "/cars/",
-    "/car/",
+    "/catalog/",
+    "/items/",
+    "/item/",
+    "/shop/",
+    "/services/",
 )
 
 SCANNER_UA_PATTERNS = (
@@ -726,8 +744,54 @@ def compute_period_window(
     raise ValueError(f"Unsupported period: {period}")
 
 
+_MONTH_MAP: dict[str, int] = {
+    "Jan": 1,
+    "Feb": 2,
+    "Mar": 3,
+    "Apr": 4,
+    "May": 5,
+    "Jun": 6,
+    "Jul": 7,
+    "Aug": 8,
+    "Sep": 9,
+    "Oct": 10,
+    "Nov": 11,
+    "Dec": 12,
+}
+_TZ_OFFSET_CACHE: dict[str, dt.timezone] = {
+    "+0000": dt.timezone.utc,
+    "+0800": dt.timezone(dt.timedelta(hours=8)),
+}
+
+
 def parse_nginx_timestamp(ts_str: str) -> dt.datetime | None:
-    """Parse Nginx timestamp like '02/Dec/2026:01:36:33 +0000' into UTC+8 datetime."""
+    """Fast-path Nginx timestamp parser ('02/Dec/2026:01:36:33 +0000') into active timezone."""
+    if len(ts_str) == 26 and ts_str[2] == "/" and ts_str[6] == "/" and ts_str[11] == ":" and ts_str[20] == " ":
+        mon = _MONTH_MAP.get(ts_str[3:6])
+        if mon is not None:
+            tz_key = ts_str[21:26]
+            tz_obj = _TZ_OFFSET_CACHE.get(tz_key)
+            if tz_obj is None and len(tz_key) == 5 and tz_key[0] in ("+", "-") and tz_key[1:].isdigit():
+                sign = 1 if tz_key[0] == "+" else -1
+                off_min = sign * (int(tz_key[1:3]) * 60 + int(tz_key[3:5]))
+                if -720 <= off_min <= 840:
+                    tz_obj = dt.timezone(dt.timedelta(minutes=off_min))
+                    if len(_TZ_OFFSET_CACHE) < 64:
+                        _TZ_OFFSET_CACHE[tz_key] = tz_obj
+            if tz_obj is not None:
+                try:
+                    parsed = dt.datetime(
+                        int(ts_str[7:11]),
+                        mon,
+                        int(ts_str[0:2]),
+                        int(ts_str[12:14]),
+                        int(ts_str[15:17]),
+                        int(ts_str[18:20]),
+                        tzinfo=tz_obj,
+                    )
+                    return parsed.astimezone(BJT)
+                except ValueError:
+                    return None
     try:
         parsed = dt.datetime.strptime(ts_str, "%d/%b/%Y:%H:%M:%S %z")
         return parsed.astimezone(BJT)
@@ -801,8 +865,8 @@ def match_official_crawler(ua_lower: str) -> str | None:
 
 def _normalize_decoded_url(raw_url: str) -> str:
     """Decode up to two URL-encoding layers and collapse duplicate slashes."""
-    decoded = unquote(unquote(raw_url)).lower()
-    return re.sub(r"/+", "/", decoded)
+    decoded = unquote(unquote(raw_url)).lower() if "%" in raw_url else raw_url.lower()
+    return re.sub(r"/+", "/", decoded) if "//" in decoded else decoded
 
 
 def is_scanner_request(entry: LogEntry, ua_lower: str) -> bool:
@@ -811,12 +875,20 @@ def is_scanner_request(entry: LogEntry, ua_lower: str) -> bool:
     if any(p in ua_lower for p in SCANNER_UA_PATTERNS):
         return True
 
-    path_lc = re.sub(r"/+", "/", entry.clean_path.lower())
-    decoded_full = _normalize_decoded_url(entry.full_path)
-    decoded_path, _sep, decoded_query = decoded_full.partition("?")
-    decoded_path = decoded_path or "/"
+    raw_path_lc = entry.clean_path.lower()
+    path_lc = re.sub(r"/+", "/", raw_path_lc) if "//" in raw_path_lc else raw_path_lc
 
-    for p in (path_lc, decoded_path):
+    if "%" in entry.full_path:
+        decoded_full = _normalize_decoded_url(entry.full_path)
+        decoded_path, _sep, decoded_query = decoded_full.partition("?")
+        decoded_path = decoded_path or "/"
+        paths_to_check: tuple[str, ...] = (path_lc, decoded_path) if decoded_path != path_lc else (path_lc,)
+    else:
+        _p, _sep, raw_query = entry.full_path.partition("?")
+        decoded_query = raw_query.lower() if raw_query else ""
+        paths_to_check = (path_lc,)
+
+    for p in paths_to_check:
         if any(p.startswith(pref) for pref in SCANNER_PATH_PREFIXES):
             return True
         if any(kw in p for kw in SCANNER_PATH_KEYWORDS):
@@ -941,19 +1013,48 @@ def classify_referer(
     return ("External Referral", clean_host, clean_host)
 
 
+COUNTRY_NAME_ZH: dict[str, str] = {
+    "CN": "中国", "HK": "香港", "TW": "台湾", "MO": "澳门", "US": "美国", "CA": "加拿大",
+    "GB": "英国", "DE": "德国", "FR": "法国", "IT": "意大利", "ES": "西班牙", "NL": "荷兰",
+    "BE": "比利时", "CH": "瑞士", "AT": "奥地利", "SE": "瑞典", "NO": "挪威", "DK": "丹麦",
+    "FI": "芬兰", "PL": "波兰", "CZ": "捷克", "HU": "匈牙利", "RO": "罗马尼亚", "GR": "希腊",
+    "PT": "葡萄牙", "IE": "爱尔兰", "UA": "乌克兰", "BY": "白俄罗斯", "RU": "俄罗斯",
+    "KZ": "哈萨克斯坦", "UZ": "乌兹别克斯坦", "KG": "吉尔吉斯斯坦", "AZ": "阿塞拜疆",
+    "GE": "格鲁吉亚", "AM": "亚美尼亚", "TR": "土耳其", "SA": "沙特阿拉伯", "AE": "阿联酋",
+    "QA": "卡塔尔", "KW": "科威特", "OM": "阿曼", "BH": "巴林", "IQ": "伊拉克", "JO": "约旦",
+    "LB": "黎巴嫩", "IL": "以色列", "IR": "伊朗", "EG": "埃及", "MA": "摩洛哥", "DZ": "阿尔及利亚",
+    "TN": "突尼斯", "LY": "利比亚", "NG": "尼日利亚", "GH": "加纳", "KE": "肯尼亚", "TZ": "坦桑尼亚",
+    "UG": "乌干达", "ET": "埃塞俄比亚", "ZA": "南非", "AO": "安哥拉", "SN": "塞内加尔",
+    "CI": "科特迪瓦", "CM": "喀麦隆", "JP": "日本", "KR": "韩国", "SG": "新加坡", "MY": "马来西亚",
+    "TH": "泰国", "VN": "越南", "ID": "印度尼西亚", "PH": "菲律宾", "IN": "印度", "PK": "巴基斯坦",
+    "BD": "孟加拉国", "LK": "斯里兰卡", "MM": "缅甸", "KH": "柬埔寨", "AU": "澳大利亚",
+    "NZ": "新西兰", "MX": "墨西哥", "BR": "巴西", "AR": "阿根廷", "CL": "智利", "CO": "哥伦比亚",
+    "PE": "秘鲁", "EC": "厄瓜多尔", "VE": "委内瑞拉", "PA": "巴拿马", "CR": "哥斯达黎加",
+    "DO": "多米尼加", "UY": "乌拉圭", "PY": "巴拉圭", "BO": "玻利维亚", "GT": "危地马拉",
+}
+
+
 def extract_geo_from_record(rec: dict[str, Any] | None) -> tuple[str, str]:
-    """Extract (country, city) supporting both MaxMind/DB-IP MMDB and Baota custom MMDB schemas."""
+    """Extract (country, city) supporting MaxMind/DB-IP, IPinfo Lite, and Baota custom MMDB schemas."""
     if not rec or not isinstance(rec, dict):
         return ("Unknown", "-")
+
+    # 1. IPinfo Lite flat schema: country_code + country (string)
+    if isinstance(rec.get("country_code"), str) and not isinstance(rec.get("country"), dict):
+        cc = str(rec.get("country_code") or "").upper().strip()
+        country = COUNTRY_NAME_ZH.get(cc) or str(rec.get("country") or cc or "Unknown").strip()
+        city = str(rec.get("city") or "-").strip() or "-"
+        return (country or "Unknown", city)
 
     country_obj = rec.get("country") or rec.get("registered_country") or {}
     if not isinstance(country_obj, dict):
         return ("Unknown", "-")
 
-    # 1. Standard MaxMind / DB-IP schema: country.names.{zh-CN,en} & city.names.{zh-CN,en}
+    # 2. Standard MaxMind / DB-IP schema: country.names.{zh-CN,en} & city.names.{zh-CN,en}
     names = country_obj.get("names")
     if isinstance(names, dict):
-        country = names.get("zh-CN") or names.get("en") or country_obj.get("iso_code") or "Unknown"
+        iso = str(country_obj.get("iso_code") or "").upper().strip()
+        country = names.get("zh-CN") or names.get("en") or COUNTRY_NAME_ZH.get(iso) or iso or "Unknown"
         city_obj = rec.get("city") or {}
         city_names = city_obj.get("names") if isinstance(city_obj, dict) else {}
         city = "-"
@@ -961,7 +1062,7 @@ def extract_geo_from_record(rec: dict[str, Any] | None) -> tuple[str, str]:
             city = city_names.get("zh-CN") or city_names.get("en") or "-"
         return (str(country), str(city))
 
-    # 2. Baota custom schema: country.country / country.province / country.city
+    # 3. Baota custom schema: country.country / country.province / country.city
     bt_country = str(country_obj.get("country") or country_obj.get("en_short_code") or "").strip()
     if bt_country:
         bt_city = str(country_obj.get("city") or country_obj.get("province") or "").strip() or "-"
@@ -971,40 +1072,65 @@ def extract_geo_from_record(rec: dict[str, Any] | None) -> tuple[str, str]:
 
 
 class GeoLookup:
-    def __init__(self, db_path: str | None) -> None:
+    def __init__(
+        self,
+        db_path: str | None,
+        fallback_db: str | None = None,
+        ipinfo_lite_db: str | None = None,
+    ) -> None:
         self._reader = None
+        self._ipinfo_reader = None
         self._cache: dict[str, tuple[str, str]] = {}
+        fb = fallback_db if fallback_db is not None else FALLBACK_GEOIP_DB
         resolved_path = db_path
-        if resolved_path and not os.path.isfile(resolved_path) and os.path.isfile(FALLBACK_GEOIP_DB):
-            resolved_path = FALLBACK_GEOIP_DB
+        if (not resolved_path or not os.path.isfile(resolved_path)) and fb and os.path.isfile(fb):
+            resolved_path = fb
         if resolved_path and maxminddb is not None and os.path.isfile(resolved_path):
             try:
                 self._reader = maxminddb.open_database(resolved_path)
             except Exception:
                 self._reader = None
+        if ipinfo_lite_db and maxminddb is not None and os.path.isfile(ipinfo_lite_db):
+            try:
+                self._ipinfo_reader = maxminddb.open_database(ipinfo_lite_db)
+            except Exception:
+                self._ipinfo_reader = None
 
     def lookup(self, ip: str) -> tuple[str, str]:
-        """Return (country_name, city_name)."""
+        """Return (country_name, city_name), preferring daily IPinfo Lite country with City DB detail."""
         if ip in self._cache:
             return self._cache[ip]
-        if self._reader is None:
-            res = ("Unknown", "-")
-            self._cache[ip] = res
-            return res
-        try:
-            rec = self._reader.get(ip)
-            res = extract_geo_from_record(rec)
-        except Exception:
-            res = ("Unknown", "-")
+        country = "Unknown"
+        city = "-"
+        if self._reader is not None:
+            try:
+                rec = self._reader.get(ip)
+                country, city = extract_geo_from_record(rec)
+            except Exception:
+                pass
+        if self._ipinfo_reader is not None:
+            try:
+                irec = self._ipinfo_reader.get(ip)
+                icountry, icity = extract_geo_from_record(irec)
+                if icountry and icountry != "Unknown":
+                    country = icountry
+                if city == "-" and icity and icity != "-":
+                    city = icity
+            except Exception:
+                pass
+        res = (country, city)
         self._cache[ip] = res
         return res
 
     def close(self) -> None:
-        if self._reader is not None:
-            try:
-                self._reader.close()
-            except Exception:
-                pass
+        for r in (self._reader, self._ipinfo_reader):
+            if r is not None:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+        self._reader = None
+        self._ipinfo_reader = None
 
 
 _DATEEXT_SUFFIX_RE = re.compile(r"^-(\d{8})(\.gz)?$")
@@ -1447,6 +1573,8 @@ def analyze_logs(
     internal_ips: set[str],
     collect_cleaned_lines: bool = True,
     site_hosts: set[str] | None = None,
+    product_prefixes: tuple[str, ...] | list[str] | None = None,
+    conversion_keywords: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Single-pass read-only aggregation for target window and previous comparison window."""
     cur = create_empty_stats()
@@ -1580,9 +1708,9 @@ def analyze_logs(
         bucket_stats["ip_pv"][entry.ip] += 1
         bucket_stats["ip_pages"][entry.ip][entry.clean_path] += 1
 
-        if is_high_intent_path(entry.clean_path):
+        if is_high_intent_path(entry.clean_path, keywords=conversion_keywords):
             bucket_stats["conversion_pages_pv"][entry.clean_path] += 1
-        elif is_product_content_path(entry.clean_path):
+        elif is_product_content_path(entry.clean_path, prefixes=product_prefixes):
             bucket_stats["product_pages_pv"][entry.clean_path] += 1
         elif entry.clean_path.startswith(("/blog/", "/docs/", "/guides/", "/news/")) and len(entry.clean_path) > 7:
             bucket_stats["solution_pages_pv"][entry.clean_path] += 1
@@ -2234,17 +2362,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     cfg = config_loader.load_config(args.config)
+    configure_timezone(cfg.get("timezone_offset_hours", 8))
     paths = cfg["paths"]
 
     site_name = args.site_name or cfg.get("site_name", DEFAULT_SITE_NAME)
+    primary_domain = str(cfg.get("primary_domain") or "").lower().strip()
     site_hosts = set(cfg.get("site_hosts") or SITE_HOSTS)
     log_path = args.log or paths["primary_log"]
-    geoip_db = args.geoip_db or paths["geoip_city_db"]
-    asn_db = args.asn_db or paths["geoip_asn_db"]
+    geoip_db = args.geoip_db if args.geoip_db is not None else paths["geoip_city_db"]
+    asn_db = args.asn_db if args.asn_db is not None else paths["geoip_asn_db"]
+    ipinfo_lite_db = paths.get("geoip_ipinfo_lite_db", DEFAULT_IPINFO_LITE_DB)
+    fallback_geoip_db = paths.get("geoip_fallback_db", FALLBACK_GEOIP_DB)
     smtp_file = args.smtp_file or paths["smtp_file"]
     recipient = args.to or cfg["email"]["recipient"]
     report_dir = args.report_dir or paths["report_dir"]
     retention_days = args.retention_days if args.retention_days is not None else int(cfg["email"]["retention_days"])
+
+    product_prefixes: tuple[str, ...] | None = None
+    conversion_keywords: tuple[str, ...] | None = None
+    for s in cfg.get("sites") or []:
+        if str(s.get("domain", "")).lower().strip() == primary_domain:
+            if s.get("product_prefixes"):
+                product_prefixes = tuple(s["product_prefixes"])
+            if s.get("conversion_keywords"):
+                conversion_keywords = tuple(s["conversion_keywords"])
+            break
 
     now_bjt = None
     if args.as_of:
@@ -2265,6 +2407,8 @@ def main(argv: list[str] | None = None) -> int:
         internal_ips,
         collect_cleaned_lines=True,
         site_hosts=site_hosts,
+        product_prefixes=product_prefixes,
+        conversion_keywords=conversion_keywords,
     )
 
     os.makedirs(report_dir, exist_ok=True)
@@ -2290,7 +2434,7 @@ def main(argv: list[str] | None = None) -> int:
             post_type=wp_cfg.get("inquiry_post_type", "inquiry"),
         )
 
-    geo = GeoLookup(geoip_db)
+    geo = GeoLookup(geoip_db, fallback_db=fallback_geoip_db, ipinfo_lite_db=ipinfo_lite_db)
     try:
         subject, body_html = render_email_html(
             window=window,

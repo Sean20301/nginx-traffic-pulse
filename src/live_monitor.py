@@ -36,6 +36,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import sqlite3
 import sys
@@ -60,7 +61,9 @@ if __package__ in (None, ""):
     import config_loader
     import multi_site_dashboard as msd
     import traffic_report as rep
+    NTP_VERSION = "1.3.1"
 else:
+    from . import __version__ as NTP_VERSION
     from . import config_loader
     from . import multi_site_dashboard as msd
     from . import traffic_report as rep
@@ -69,6 +72,7 @@ else:
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18790
 DEFAULT_ASN_DB = "/opt/nginx-traffic-pulse/data/dbip-asn-lite.mmdb"
+DEFAULT_IPINFO_LITE_DB = rep.DEFAULT_IPINFO_LITE_DB
 DEFAULT_CACHE_DB = "/var/lib/nginx-traffic-pulse/ip_intel_cache.db"
 DEFAULT_TRENDS_DB = msd.DEFAULT_TRENDS_DB
 DEFAULT_PAGE_SIZE = 50
@@ -76,6 +80,7 @@ ALLOWED_PAGE_SIZES = (50, 100, 200)
 MAX_CSV_EXPORT_ROWS = 20000
 LIVE_MICRO_CACHE_MAX_ENTRIES = 64
 CACHE_TTL_SECONDS = 7 * 86400
+CACHE_TTL_RISK_SECONDS = 3 * 86400
 PRUNE_INTERVAL_SECONDS = 6 * 3600
 MEM_CACHE_MAX_SIZE = 4096
 MAX_TAIL_READ_BYTES = 32 * 1024 * 1024  # 32 MB reverse-chunk safety cap
@@ -86,6 +91,10 @@ MAX_FORCED_CHECKS_PER_MINUTE = 20
 MAX_CONCURRENT_REQUESTS = 16
 REQUEST_SOCKET_TIMEOUT = 15.0
 MAX_REDIRECT_HOPS = 3
+CHANNEL_FILTER_ALIASES: dict[str, str] = {
+    "Social": "Social & Messaging",
+    "Referral": "External Referral",
+}
 _LOG_SCAN_SEM = threading.BoundedSemaphore(2)
 
 DATACENTER_ORG_KEYWORDS = (
@@ -150,9 +159,16 @@ DATACENTER_ORG_KEYWORDS = (
     "hosting",
     "datacenter",
     "data center",
+    "colocation",
     "vps",
-    "cloud ",
-    "server",
+    "dedicated server",
+    "virtual server",
+    "cloud server",
+    "web server",
+    "cloud computing",
+    "cloud hosting",
+    "cloud services",
+    "cloud infrastructure",
 )
 
 EU_MEMBER_CODES = {
@@ -898,33 +914,67 @@ def evaluate_high_intent(
 
 
 class OfflineGeoAsn:
-    """Thread-safe offline lookup using DB-IP City + DB-IP ASN MMDB."""
+    """Thread-safe offline lookup supporting DB-IP Lite, MaxMind GeoLite2, and daily IPinfo Lite MMDB."""
 
-    def __init__(self, city_db: str, asn_db: str) -> None:
+    def __init__(
+        self,
+        city_db: str,
+        asn_db: str,
+        ipinfo_lite_db: str = "",
+        fallback_city_db: str = "",
+    ) -> None:
+        self._city_db = city_db
+        self._asn_db = asn_db
+        self._ipinfo_lite_db = ipinfo_lite_db
+        self._fallback_city_db = fallback_city_db
+        self._lock = threading.RLock()
         self._city_reader = None
         self._asn_reader = None
-        if maxminddb is not None:
-            city_path = city_db if os.path.isfile(city_db) else rep.FALLBACK_GEOIP_DB
-            if city_path and os.path.isfile(city_path):
-                try:
-                    self._city_reader = maxminddb.open_database(city_path)
-                except Exception:
-                    self._city_reader = None
-            if asn_db and os.path.isfile(asn_db):
-                try:
-                    self._asn_reader = maxminddb.open_database(asn_db)
-                except Exception:
-                    self._asn_reader = None
+        self._ipinfo_reader = None
+        self.reload()
 
-    def close(self) -> None:
-        for reader in (self._city_reader, self._asn_reader):
+    def _open_one(self, path: str) -> Any:
+        if maxminddb is None or not path or not os.path.isfile(path):
+            return None
+        try:
+            return maxminddb.open_database(path)
+        except Exception:
+            return None
+
+    def reload(self) -> bool:
+        """Atomically reopen offline MMDB databases for zero-downtime refresh (SIGHUP)."""
+        fb = self._fallback_city_db or rep.FALLBACK_GEOIP_DB
+        city_path = self._city_db if (self._city_db and os.path.isfile(self._city_db)) else fb
+        new_city = self._open_one(city_path)
+        new_asn = self._open_one(self._asn_db)
+        new_ipinfo = self._open_one(self._ipinfo_lite_db)
+
+        with self._lock:
+            old_readers = (self._city_reader, self._asn_reader, self._ipinfo_reader)
+            self._city_reader = new_city
+            self._asn_reader = new_asn
+            self._ipinfo_reader = new_ipinfo
+
+        for reader in old_readers:
             if reader is not None:
                 try:
                     reader.close()
                 except Exception:
                     pass
-        self._city_reader = None
-        self._asn_reader = None
+        return any(r is not None for r in (new_city, new_asn, new_ipinfo))
+
+    def close(self) -> None:
+        with self._lock:
+            old_readers = (self._city_reader, self._asn_reader, self._ipinfo_reader)
+            self._city_reader = None
+            self._asn_reader = None
+            self._ipinfo_reader = None
+        for reader in old_readers:
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
 
     def lookup(self, ip: str) -> dict[str, Any]:
         country_zh = "Unknown"
@@ -933,27 +983,51 @@ class OfflineGeoAsn:
         asn_num = ""
         asn_org = ""
 
-        if self._city_reader is not None:
-            try:
-                rec = self._city_reader.get(ip) or {}
-                country_zh, city = rep.extract_geo_from_record(rec)
-                cobj = rec.get("country") or rec.get("registered_country") or {}
-                if isinstance(cobj, dict):
-                    country_code = str(cobj.get("iso_code") or cobj.get("en_short_code") or "").upper()
-            except Exception:
-                pass
+        with self._lock:
+            city_reader = self._city_reader
+            asn_reader = self._asn_reader
+            ipinfo_reader = self._ipinfo_reader
 
-        if self._asn_reader is not None:
-            try:
-                arec = self._asn_reader.get(ip) or {}
-                num = arec.get("autonomous_system_number")
-                org = arec.get("autonomous_system_organization")
-                if num:
-                    asn_num = f"AS{num}"
-                if org:
-                    asn_org = str(org)
-            except Exception:
-                pass
+            if city_reader is not None:
+                try:
+                    rec = city_reader.get(ip) or {}
+                    country_zh, city = rep.extract_geo_from_record(rec)
+                    cobj = rec.get("country") or rec.get("registered_country") or {}
+                    if isinstance(cobj, dict):
+                        country_code = str(cobj.get("iso_code") or cobj.get("en_short_code") or "").upper()
+                except Exception:
+                    pass
+
+            if asn_reader is not None:
+                try:
+                    arec = asn_reader.get(ip) or {}
+                    num = arec.get("autonomous_system_number")
+                    org = arec.get("autonomous_system_organization")
+                    if num:
+                        asn_num = f"AS{num}"
+                    if org:
+                        asn_org = str(org)
+                except Exception:
+                    pass
+
+            # Daily IPinfo Lite MMDB (commercial-grade Country + ASN) overrides stale monthly ASN/country
+            if ipinfo_reader is not None:
+                try:
+                    irec = ipinfo_reader.get(ip) or {}
+                    if isinstance(irec, dict):
+                        icc = str(irec.get("country_code") or "").upper().strip()
+                        if icc:
+                            if icc != country_code or country_zh == "Unknown":
+                                country_zh = rep.COUNTRY_NAME_ZH.get(icc) or str(irec.get("country") or icc)
+                            country_code = icc
+                        iasn = str(irec.get("asn") or "").strip()
+                        if iasn:
+                            asn_num = iasn if iasn.upper().startswith("AS") else f"AS{iasn}"
+                        ias_name = str(irec.get("as_name") or "").strip()
+                        if ias_name:
+                            asn_org = ias_name
+                except Exception:
+                    pass
 
         is_dc = is_datacenter_org_name(asn_org)
         return {
@@ -982,15 +1056,30 @@ class OfflineGeoAsn:
 class IpIntelService:
     """
     Hybrid offline + live deep check IP intelligence engine with:
-      - WAL-mode SQLite persistent cache (7-day TTL + automatic pruning)
+      - WAL-mode SQLite persistent cache (tiered 3d/7d TTL + automatic pruning)
       - In-memory LRU cache + batch SQLite IN(...) lookup (eliminates per-row connect overhead)
+      - Batch api.ipquery.io prefetch for background deep checks
       - Per-IP & global rate limiting on forced re-checks
-      - SSRF-safe HTTPS-only outbound requests
+      - SSRF-safe HTTPS-only outbound requests & SIGHUP zero-downtime MMDB reload
     """
 
-    def __init__(self, city_db: str, asn_db: str, cache_db: str) -> None:
-        self.offline = OfflineGeoAsn(city_db, asn_db)
+    def __init__(
+        self,
+        city_db: str,
+        asn_db: str,
+        cache_db: str,
+        ipinfo_lite_db: str = "",
+        fallback_city_db: str = "",
+        force_cooldown_seconds: float = FORCE_CHECK_COOLDOWN_SECONDS,
+    ) -> None:
+        self.offline = OfflineGeoAsn(
+            city_db,
+            asn_db,
+            ipinfo_lite_db=ipinfo_lite_db,
+            fallback_city_db=fallback_city_db,
+        )
         self.cache_db = cache_db
+        self._force_cooldown_seconds = max(1.0, float(force_cooldown_seconds))
         self._lock = threading.Lock()
         self._inflight: set[str] = set()
         self._mem_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -1000,6 +1089,25 @@ class IpIntelService:
         self._version = 0
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="ipintel")
         self._init_db()
+
+    @staticmethod
+    def _ttl_for_record(data: dict[str, Any]) -> int:
+        risk_score = data.get("risk_score")
+        if (
+            data.get("is_vpn")
+            or data.get("is_proxy")
+            or data.get("is_tor")
+            or data.get("is_mobile")
+            or (isinstance(risk_score, (int, float)) and risk_score >= 60)
+        ):
+            return CACHE_TTL_RISK_SECONDS
+        return CACHE_TTL_SECONDS
+
+    def reload_offline_dbs(self) -> bool:
+        ok = self.offline.reload()
+        with self._lock:
+            self._version += 1
+        return ok
 
     @property
     def version(self) -> int:
@@ -1069,7 +1177,7 @@ class IpIntelService:
             mem = self._mem_cache.get(ip)
             if mem is not None:
                 ts, payload = mem
-                if now - ts <= CACHE_TTL_SECONDS:
+                if now - ts <= self._ttl_for_record(payload):
                     self._mem_cache.move_to_end(ip)
                     return payload
                 self._mem_cache.pop(ip, None)
@@ -1090,6 +1198,8 @@ class IpIntelService:
             try:
                 parsed = json.loads(data_json)
             except json.JSONDecodeError:
+                return None
+            if now - int(updated_at) > self._ttl_for_record(parsed):
                 return None
             self._mem_put(ip, float(updated_at), parsed)
             return parsed
@@ -1130,7 +1240,7 @@ class IpIntelService:
         with self._lock:
             for ip in unique_ips:
                 mem = self._mem_cache.get(ip)
-                if mem is not None and (now - mem[0]) <= CACHE_TTL_SECONDS:
+                if mem is not None and (now - mem[0]) <= self._ttl_for_record(mem[1]):
                     self._mem_cache.move_to_end(ip)
                     raw_hits[ip] = mem[1]
                 else:
@@ -1153,6 +1263,8 @@ class IpIntelService:
                                     parsed = json.loads(data_json)
                                 except json.JSONDecodeError:
                                     continue
+                                if now - int(updated_at) > self._ttl_for_record(parsed):
+                                    continue
                                 raw_hits[r_ip] = parsed
                                 self._mem_put(r_ip, float(updated_at), parsed)
                 finally:
@@ -1170,11 +1282,12 @@ class IpIntelService:
         """
         Queue uncached public IPs (plus legacy multi-timezone cache entries missing
         an IANA timezone once) for non-blocking background deep checks.
+        Batches >=2 IPs through a single api.ipquery.io multi-IP request to cut outbound load.
         """
         self.prune_expired(force=False)
-        queued = 0
+        queued_items: list[tuple[str, bool]] = []
         for ip in ips:
-            if queued >= max_new:
+            if len(queued_items) >= max_new:
                 break
             if not is_valid_public_ip(ip):
                 continue
@@ -1191,8 +1304,13 @@ class IpIntelService:
                 if ip in self._inflight:
                     continue
                 self._inflight.add(ip)
-            queued += 1
-            self._executor.submit(self._run_bg_check, ip, refresh_tz)
+            queued_items.append((ip, refresh_tz))
+
+        if len(queued_items) == 1:
+            ip0, rtz0 = queued_items[0]
+            self._executor.submit(self._run_bg_check, ip0, rtz0)
+        elif len(queued_items) >= 2:
+            self._executor.submit(self._run_bg_batch, queued_items)
 
     def _run_bg_check(self, ip: str, refresh_tz: bool = False) -> None:
         try:
@@ -1201,12 +1319,40 @@ class IpIntelService:
             with self._lock:
                 self._inflight.discard(ip)
 
+    def _run_bg_batch(self, items: list[tuple[str, bool]]) -> None:
+        try:
+            ip_list = [ip for ip, _ in items]
+            prefetched: dict[str, dict[str, Any]] = {}
+            joined = ",".join(urllib.parse.quote(ip) for ip in ip_list)
+            batch_res = self._http_get_json(f"https://api.ipquery.io/{joined}", timeout=6.5)
+            if isinstance(batch_res, list):
+                for obj in batch_res:
+                    if isinstance(obj, dict) and obj.get("ip"):
+                        prefetched[str(obj["ip"])] = obj
+            elif isinstance(batch_res, dict) and batch_res.get("ip"):
+                prefetched[str(batch_res["ip"])] = batch_res
+
+            for ip, refresh_tz in items:
+                try:
+                    self.deep_check(
+                        ip,
+                        force=False,
+                        refresh_tz=refresh_tz,
+                        prefetched_ipq=prefetched.get(ip),
+                    )
+                except Exception:
+                    pass
+        finally:
+            with self._lock:
+                for ip, _ in items:
+                    self._inflight.discard(ip)
+
     def _check_force_rate_limit(self, ip: str) -> bool:
         """Return True if forced refresh is allowed, False if in cooldown / global quota exceeded."""
         now = time.monotonic()
         with self._lock:
             last_ip = self._force_ip_ts.get(ip, 0.0)
-            if last_ip and (now - last_ip) < FORCE_CHECK_COOLDOWN_SECONDS:
+            if last_ip and (now - last_ip) < self._force_cooldown_seconds:
                 return False
             while self._force_global_ts and (now - self._force_global_ts[0]) > 60.0:
                 self._force_global_ts.popleft()
@@ -1216,31 +1362,37 @@ class IpIntelService:
             self._force_global_ts.append(now)
             # Keep dict bounded
             if len(self._force_ip_ts) > 1000:
-                cutoff = now - FORCE_CHECK_COOLDOWN_SECONDS * 2
+                cutoff = now - self._force_cooldown_seconds * 2
                 self._force_ip_ts = {k: v for k, v in self._force_ip_ts.items() if v >= cutoff}
             return True
 
-    def _http_get_json(self, url: str, timeout: float = 5.0) -> dict[str, Any] | None:
+    def _http_get_json(self, url: str, timeout: float = 5.0) -> Any:
         try:
             validate_public_https_url(url)
         except Exception:
             return None
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "Nginx-Traffic-Pulse/1.0", "Accept": "application/json"},
+            headers={"User-Agent": f"Nginx-Traffic-Pulse/{NTP_VERSION}", "Accept": "application/json"},
         )
         setattr(req, "_safe_hops", 0)
         try:
             with _SAFE_HTTPS_OPENER.open(req, timeout=timeout) as resp:
                 if resp.status != 200:
                     return None
-                raw = resp.read(256 * 1024)
+                raw = resp.read(512 * 1024)
                 return json.loads(raw.decode("utf-8", errors="replace"))
         except Exception:
             return None
 
-    def deep_check(self, ip: str, force: bool = False, refresh_tz: bool = False) -> dict[str, Any]:
-        """Run SSRF-safe HTTPS deep check via ipquery.io + ipwho.is fallback + RDAP, cached 7 days."""
+    def deep_check(
+        self,
+        ip: str,
+        force: bool = False,
+        refresh_tz: bool = False,
+        prefetched_ipq: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run SSRF-safe HTTPS deep check via ipquery.io + ipwho.is fallback + RDAP, cached with tiered TTL."""
         if force and not self._check_force_rate_limit(ip):
             res = self.get_fast(ip)
             res["cooldown"] = True
@@ -1259,7 +1411,11 @@ class IpIntelService:
         sources_used: list[str] = ["offline"]
 
         # 1. api.ipquery.io (HTTPS: risk_score, datacenter, vpn, proxy, tor, mobile, asn, location)
-        ipq = self._http_get_json(f"https://api.ipquery.io/{urllib.parse.quote(ip)}", timeout=5.5)
+        ipq = (
+            prefetched_ipq
+            if isinstance(prefetched_ipq, dict) and prefetched_ipq.get("ip")
+            else self._http_get_json(f"https://api.ipquery.io/{urllib.parse.quote(ip)}", timeout=5.5)
+        )
         if isinstance(ipq, dict) and ipq.get("ip"):
             sources_used.append("ipquery.io")
             isp_obj = ipq.get("isp") or {}
@@ -1271,12 +1427,16 @@ class IpIntelService:
                 data["org"] = str(isp_obj["org"])
             if isp_obj.get("isp"):
                 data["isp"] = str(isp_obj["isp"])
-            if loc_obj.get("country_code"):
-                data["country_code"] = str(loc_obj["country_code"]).upper()
-            if data["country"] == "Unknown" and loc_obj.get("country"):
+            online_cc = str(loc_obj.get("country_code") or "").upper().strip()
+            if online_cc:
+                if online_cc != data["country_code"] or data["country"] == "Unknown":
+                    data["country"] = rep.COUNTRY_NAME_ZH.get(online_cc) or str(loc_obj.get("country") or online_cc)
+                data["country_code"] = online_cc
+            elif data["country"] == "Unknown" and loc_obj.get("country"):
                 data["country"] = str(loc_obj["country"])
-            if data["city"] == "-" and loc_obj.get("city"):
-                data["city"] = str(loc_obj["city"])
+            online_city = str(loc_obj.get("city") or "").strip()
+            if online_city and (data["city"] == "-" or not online_cc or online_cc == data["country_code"]):
+                data["city"] = online_city
             if loc_obj.get("timezone"):
                 data["timezone"] = str(loc_obj["timezone"]).strip()
             if loc_obj.get("localtime"):
@@ -1296,12 +1456,16 @@ class IpIntelService:
             ipw = self._http_get_json(f"https://ipwho.is/{urllib.parse.quote(ip)}", timeout=4.5)
             if isinstance(ipw, dict) and ipw.get("success") is True:
                 sources_used.append("ipwho.is")
-                if ipw.get("country_code"):
-                    data["country_code"] = str(ipw["country_code"]).upper()
-                if data["country"] == "Unknown" and ipw.get("country"):
+                online_cc = str(ipw.get("country_code") or "").upper().strip()
+                if online_cc:
+                    if online_cc != data["country_code"] or data["country"] == "Unknown":
+                        data["country"] = rep.COUNTRY_NAME_ZH.get(online_cc) or str(ipw.get("country") or online_cc)
+                    data["country_code"] = online_cc
+                elif data["country"] == "Unknown" and ipw.get("country"):
                     data["country"] = str(ipw["country"])
-                if data["city"] == "-" and ipw.get("city"):
-                    data["city"] = str(ipw["city"])
+                online_city = str(ipw.get("city") or "").strip()
+                if online_city and (data["city"] == "-" or not online_cc or online_cc == data["country_code"]):
+                    data["city"] = online_city
                 tz_obj = ipw.get("timezone") or {}
                 if isinstance(tz_obj, dict):
                     if tz_obj.get("id"):
@@ -1471,6 +1635,123 @@ def export_sessions_csv(live_payload: dict[str, Any]) -> bytes:
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
+def _evaluate_disguised_session(
+    cat_name: str,
+    intel_obj: dict[str, Any],
+    locale_chk: dict[str, Any],
+) -> tuple[bool, list[str]]:
+    reasons_d: list[str] = []
+    if cat_name == "human":
+        if (
+            intel_obj.get("is_datacenter")
+            or intel_obj.get("is_vpn")
+            or intel_obj.get("is_proxy")
+            or intel_obj.get("is_tor")
+            or (isinstance(intel_obj.get("risk_score"), (int, float)) and intel_obj["risk_score"] >= 60)
+        ):
+            reasons_d.append("机房/代理疑似伪装")
+        if locale_chk.get("suspicious"):
+            reasons_d.append(locale_chk["label"])
+    return (bool(reasons_d), reasons_d)
+
+
+def _compute_facets_from_rows(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    country_facets: Counter = Counter()
+    country_labels: dict[str, str] = {}
+    lang_facets: Counter = Counter()
+    lang_labels: dict[str, str] = {}
+    for r in rows:
+        cc = r["_cc"]
+        c_label = r["_country"]
+        c_key = cc or c_label
+        country_facets[c_key] += 1
+        country_labels[c_key] = f"{c_label} ({cc})" if cc and cc not in c_label else c_label
+
+        lang_info = r["lang"]
+        if lang_info.get("captured"):
+            if lang_info.get("present"):
+                l_base = str(lang_info.get("base") or "").lower()
+                if l_base:
+                    lang_facets[l_base] += 1
+                    lang_labels[l_base] = str(lang_info.get("label") or l_base)
+            else:
+                lang_facets["missing"] += 1
+                lang_labels["missing"] = "缺失语言头"
+    return {
+        "countries": [
+            {"code": k, "label": country_labels.get(k, k), "count": cnt}
+            for k, cnt in country_facets.most_common(40)
+        ],
+        "langs": [
+            {"code": k, "label": lang_labels.get(k, k), "count": cnt}
+            for k, cnt in lang_facets.most_common(25)
+        ],
+    }
+
+
+def refresh_snapshot_intel(snapshot: dict[str, Any], intel_svc: IpIntelService) -> None:
+    """In-memory O(N) refresh of snapshot IP intel when intel_svc.version advances (zero disk I/O)."""
+    cur_ver = intel_svc.version
+    if snapshot.get("_intel_version") == cur_ver:
+        return
+    lock = snapshot.get("_lock")
+    if lock is None:
+        return
+    with lock:
+        if snapshot.get("_intel_version") == intel_svc.version:
+            return
+        rows = snapshot["scored_rows"]
+        raw_events = snapshot.get("_raw_events") or []
+        needed_ips = [r["ip"] for r in rows] + [ev["ip"] for ev in raw_events]
+        intel_map = intel_svc.get_fast_many(needed_ips)
+        high_intent_count = 0
+        for r in rows:
+            intel = intel_map.get(r["ip"]) or intel_svc.get_fast(r["ip"])
+            r["intel"] = intel
+            cc = str(intel.get("country_code") or "").upper().strip()
+            c_label = str(intel.get("country") or "Unknown").strip()
+            r["_cc"] = cc
+            r["_country"] = c_label
+            locale_check = evaluate_locale_consistency(
+                country_code=cc,
+                lang_info=r["lang"],
+                sec_fetch_mode=r["sec_fetch_mode"],
+                sec_fetch_site=r["sec_fetch_site"],
+                browser=r["browser"],
+                category=r["category"],
+            )
+            disguised_warning, disguised_reasons = _evaluate_disguised_session(r["category"], intel, locale_check)
+            sess_stub = {
+                "category": r["category"],
+                "unique_paths": r["_unique_paths"],
+                "product_paths": r["_product_paths"],
+                "channels": r["channels"],
+                "hit_conversion_path": r["_hit_conversion_path"],
+            }
+            high_intent, intent_score, intent_reasons = evaluate_high_intent(
+                sess_stub,
+                intel,
+                disguised_warning,
+                locale_check=locale_check,
+                lang_info=r["lang"],
+                sec_fetch_mode=r["sec_fetch_mode"],
+            )
+            r["locale_check"] = locale_check
+            r["disguised_warning"] = disguised_warning
+            r["disguised_reasons"] = disguised_reasons
+            r["high_intent"] = high_intent
+            r["intent_score"] = intent_score
+            r["intent_reasons"] = intent_reasons
+            if high_intent:
+                high_intent_count += 1
+        for ev in raw_events:
+            ev["intel"] = intel_map.get(ev["ip"]) or intel_svc.get_fast(ev["ip"])
+        if snapshot.get("_snapshot_cat") == "all":
+            snapshot["counts"]["high_intent_ips"] = high_intent_count
+        snapshot["facets"] = _compute_facets_from_rows(rows)
+        snapshot["_intel_version"] = intel_svc.version
+
+
 def build_live_snapshot(
     domain: str,
     window_key: str,
@@ -1482,8 +1763,9 @@ def build_live_snapshot(
     now_bjt: dt.datetime | None = None,
     *,
     sites: list[dict[str, Any]] | None = None,
+    max_tail_bytes: int = MAX_TAIL_READ_BYTES,
 ) -> dict[str, Any]:
-    """Scan logs once and build an immutable full-window scored snapshot for fast slicing/pagination/CSV."""
+    """Scan logs once and build a full-window scored snapshot for fast multi-tab slicing/pagination/CSV."""
     if now_bjt is None:
         now_bjt = dt.datetime.now(rep.BJT)
     elif now_bjt.tzinfo is None:
@@ -1508,11 +1790,12 @@ def build_live_snapshot(
         window_label = "过去 24 小时"
 
     prod_prefixes, conv_keywords = msd.get_site_rules(domain, sites=sites)
+    tail_cap = max(1024 * 1024, int(max_tail_bytes))
 
     log_path = os.path.join(log_dir, f"{domain}.log")
     with _LOG_SCAN_SEM:
         lines, truncated, bytes_read = rep.tail_log_files_since(
-            log_path, since, max_bytes=MAX_TAIL_READ_BYTES
+            log_path, since, max_bytes=tail_cap
         )
     site_hosts = msd.build_site_hosts(domain)
     internal_ips = internal_ips if internal_ips is not None else set(rep.DEFAULT_INTERNAL_IPS)
@@ -1749,27 +2032,13 @@ def build_live_snapshot(
     recent_events = list(reversed(events))
 
     # Batch-fetch intel for all distinct IPs in ONE SQLite/RAM lookup
+    intel_ver_before = intel_svc.version
     all_needed_ips = (
         [s["ip"] for s in all_sessions_list]
         + [ev["ip"] for ev in recent_events]
         + list(extra_human_sessions.keys())
     )
     intel_map = intel_svc.get_fast_many(all_needed_ips)
-
-    def _evaluate_disguised(cat_name: str, intel_obj: dict[str, Any], locale_chk: dict[str, Any]) -> tuple[bool, list[str]]:
-        reasons_d: list[str] = []
-        if cat_name == "human":
-            if (
-                intel_obj.get("is_datacenter")
-                or intel_obj.get("is_vpn")
-                or intel_obj.get("is_proxy")
-                or intel_obj.get("is_tor")
-                or (isinstance(intel_obj.get("risk_score"), (int, float)) and intel_obj["risk_score"] >= 60)
-            ):
-                reasons_d.append("机房/代理疑似伪装")
-            if locale_chk.get("suspicious"):
-                reasons_d.append(locale_chk["label"])
-        return (bool(reasons_d), reasons_d)
 
     high_intent_count = 0
     if track_extra_humans:
@@ -1784,7 +2053,7 @@ def build_live_snapshot(
                 browser=hs["browser"],
                 category="human",
             )
-            h_disg, _ = _evaluate_disguised("human", h_intel, h_lc)
+            h_disg, _ = _evaluate_disguised_session("human", h_intel, h_lc)
             is_hi, _sc, _rs = evaluate_high_intent(
                 hs,
                 h_intel,
@@ -1796,10 +2065,6 @@ def build_live_snapshot(
             if is_hi:
                 high_intent_count += 1
 
-    country_facets: Counter = Counter()
-    country_labels: dict[str, str] = {}
-    lang_facets: Counter = Counter()
-    lang_labels: dict[str, str] = {}
     total_in_category = 0
     scored_rows: list[dict[str, Any]] = []
     deep_check_priority: list[tuple[int, float, str]] = []
@@ -1815,7 +2080,7 @@ def build_live_snapshot(
             browser=s["browser"],
             category=s["category"],
         )
-        disguised_warning, disguised_reasons = _evaluate_disguised(s["category"], intel, locale_check)
+        disguised_warning, disguised_reasons = _evaluate_disguised_session(s["category"], intel, locale_check)
         high_intent, intent_score, intent_reasons = evaluate_high_intent(
             s,
             intel,
@@ -1836,20 +2101,6 @@ def build_live_snapshot(
 
         cc = str(intel.get("country_code") or "").upper().strip()
         c_label = str(intel.get("country") or "Unknown").strip()
-        c_key = cc or c_label
-        country_facets[c_key] += 1
-        country_labels[c_key] = f"{c_label} ({cc})" if cc and cc not in c_label else c_label
-
-        if lang_info.get("captured"):
-            if lang_info.get("present"):
-                l_base = str(lang_info.get("base") or "").lower()
-                if l_base:
-                    lang_facets[l_base] += 1
-                    lang_labels[l_base] = str(lang_info.get("label") or l_base)
-            else:
-                lang_facets["missing"] += 1
-                lang_labels["missing"] = "缺失语言头"
-
         primary_source = s["sources"].most_common(1)[0][0] if s["sources"] else "Direct / No Referrer"
         latest_path = s["trail"][-1]["path"] if s["trail"] else "/"
         latest_status = s["trail"][-1]["status"] if s["trail"] else 200
@@ -1859,6 +2110,8 @@ def build_live_snapshot(
                 "_cc": cc,
                 "_country": c_label,
                 "_unique_paths": tuple(s["unique_paths"]),
+                "_product_paths": tuple(s["product_paths"]),
+                "_hit_conversion_path": bool(s["hit_conversion_path"]),
                 "ip": s["ip"],
                 "category": s["category"],
                 "category_detail": s["category_detail"],
@@ -1896,31 +2149,20 @@ def build_live_snapshot(
         ev_lang = rep.parse_accept_language(ev.pop("_accept_lang", ""))
         ev["lang_primary"] = ev_lang["primary"] if ev_lang["captured"] else ""
         ev["lang_label"] = ev_lang["label"] if ev_lang["captured"] else ""
-        ev_intel = intel_map.get(ev["ip"]) or intel_svc.get_fast(ev["ip"])
-        ev["intel"] = ev_intel
-        ev["local_time"] = format_visitor_local_time(
-            ev["ts"],
-            str(ev_intel.get("timezone") or ""),
-            ev_intel.get("tz_offset_sec") if isinstance(ev_intel.get("tz_offset_sec"), int) else None,
-        )
-
-    facets_countries = [
-        {"code": k, "label": country_labels.get(k, k), "count": cnt}
-        for k, cnt in country_facets.most_common(40)
-    ]
-    facets_langs = [
-        {"code": k, "label": lang_labels.get(k, k), "count": cnt}
-        for k, cnt in lang_facets.most_common(25)
-    ]
+        ev["intel"] = intel_map.get(ev["ip"]) or intel_svc.get_fast(ev["ip"])
 
     return {
+        "_lock": threading.Lock(),
+        "_intel_version": intel_ver_before,
+        "_snapshot_cat": category_filter,
+        "_raw_events": recent_events,
         "domain": domain,
         "window": window_key,
         "window_label": window_label,
         "updated": now_bjt.strftime("%Y-%m-%d %H:%M:%S UTC+8"),
         "truncated": truncated,
         "scanned_mb": round(bytes_read / (1024 * 1024), 2),
-        "max_tail_mb": int(MAX_TAIL_READ_BYTES // (1024 * 1024)),
+        "max_tail_mb": int(tail_cap // (1024 * 1024)),
         "total_in_category": total_in_category,
         "counts": {
             "human_hits": counts_by_cat["human"],
@@ -1933,10 +2175,7 @@ def build_live_snapshot(
             "scanner_hits": counts_by_cat["scanner"],
             "scanner_ips": len(ips_by_cat["scanner"]),
         },
-        "facets": {
-            "countries": facets_countries,
-            "langs": facets_langs,
-        },
+        "facets": _compute_facets_from_rows(scored_rows),
         "scored_rows": scored_rows,
         "events": recent_events,
     }
@@ -1945,6 +2184,7 @@ def build_live_snapshot(
 def slice_live_snapshot(
     snapshot: dict[str, Any],
     *,
+    category_filter: str = "",
     page: int = 1,
     page_size: int = DEFAULT_PAGE_SIZE,
     sort_by: str = "recent",
@@ -1954,8 +2194,13 @@ def slice_live_snapshot(
     q_filter: str = "",
     hide_disguised: bool = False,
     return_all_sessions: bool = False,
+    include_events: bool = True,
+    intel_svc: IpIntelService | None = None,
 ) -> dict[str, Any]:
-    """Filter, sort, and paginate an immutable live snapshot in milliseconds without re-reading logs."""
+    """Filter, sort, and paginate a shared live snapshot in milliseconds without re-reading logs."""
+    if intel_svc is not None:
+        refresh_snapshot_intel(snapshot, intel_svc)
+
     if sort_by not in ("recent", "pv", "intent"):
         sort_by = "recent"
     if page_size not in ALLOWED_PAGE_SIZES:
@@ -1965,11 +2210,25 @@ def slice_live_snapshot(
     cf_up = cf.upper()
     cf_low = cf.lower()
     lf = (lang_filter or "").strip().lower()
-    chf = (channel_filter or "").strip()
+    chf_raw = (channel_filter or "").strip()
+    chf = CHANNEL_FILTER_ALIASES.get(chf_raw, chf_raw)
     qf = (q_filter or "").strip().lower()
 
+    active_cat = (category_filter or "").strip()
+    if active_cat and active_cat != "all" and snapshot.get("_snapshot_cat") == "all":
+        if active_cat == "high_intent":
+            cat_rows = [r for r in snapshot["scored_rows"] if r["high_intent"]]
+        else:
+            cat_rows = [r for r in snapshot["scored_rows"] if r["category"] == active_cat]
+        total_in_cat = len(cat_rows)
+        facets_out = _compute_facets_from_rows(cat_rows)
+    else:
+        cat_rows = snapshot["scored_rows"]
+        total_in_cat = snapshot["total_in_category"]
+        facets_out = snapshot["facets"]
+
     filtered: list[dict[str, Any]] = []
-    for r in snapshot["scored_rows"]:
+    for r in cat_rows:
         if hide_disguised and r["disguised_warning"]:
             continue
         if cf:
@@ -2041,6 +2300,8 @@ def slice_live_snapshot(
         out_row.pop("_cc", None)
         out_row.pop("_country", None)
         out_row.pop("_unique_paths", None)
+        out_row.pop("_product_paths", None)
+        out_row.pop("_hit_conversion_path", None)
         intel = out_row["intel"]
         out_row["local_time"] = format_visitor_local_time(
             last_ts,
@@ -2048,6 +2309,26 @@ def slice_live_snapshot(
             intel.get("tz_offset_sec") if isinstance(intel.get("tz_offset_sec"), int) else None,
         )
         session_out.append(out_row)
+
+    events_out: list[dict[str, Any]] = []
+    if include_events:
+        raw_events = snapshot.get("_raw_events") or snapshot.get("events") or []
+        hi_ips = {r["ip"] for r in cat_rows} if active_cat == "high_intent" else None
+        for ev in raw_events:
+            if active_cat and active_cat != "all" and snapshot.get("_snapshot_cat") == "all":
+                if active_cat == "high_intent":
+                    if ev["category"] != "human" or (hi_ips is not None and ev["ip"] not in hi_ips):
+                        continue
+                elif ev["category"] != active_cat:
+                    continue
+            ev_copy = dict(ev)
+            ev_intel = ev_copy.get("intel") or {}
+            ev_copy["local_time"] = format_visitor_local_time(
+                ev_copy["ts"],
+                str(ev_intel.get("timezone") or ""),
+                ev_intel.get("tz_offset_sec") if isinstance(ev_intel.get("tz_offset_sec"), int) else None,
+            )
+            events_out.append(ev_copy)
 
     return {
         "domain": snapshot["domain"],
@@ -2061,16 +2342,16 @@ def slice_live_snapshot(
         "pagination": {
             "page": page,
             "page_size": page_size,
-            "total_sessions": snapshot["total_in_category"],
+            "total_sessions": total_in_cat,
             "filtered_sessions": filtered_total,
             "total_pages": total_pages,
             "has_prev": page > 1,
             "has_next": page < total_pages,
             "sort": sort_by,
         },
-        "facets": snapshot["facets"],
+        "facets": facets_out,
         "sessions": session_out,
-        "events": snapshot["events"],
+        "events": events_out,
     }
 
 
@@ -2094,6 +2375,8 @@ def query_live_data(
     q_filter: str = "",
     hide_disguised: bool = False,
     return_all_sessions: bool = False,
+    include_events: bool = True,
+    max_tail_bytes: int = MAX_TAIL_READ_BYTES,
 ) -> dict[str, Any]:
     """Build real-time visitor sessions (full-window scan, server-side filter/sort/pagination) and raw hit stream."""
     snap = build_live_snapshot(
@@ -2106,9 +2389,11 @@ def query_live_data(
         internal_ips=internal_ips,
         now_bjt=now_bjt,
         sites=sites,
+        max_tail_bytes=max_tail_bytes,
     )
     return slice_live_snapshot(
         snap,
+        category_filter=category_filter,
         page=page,
         page_size=page_size,
         sort_by=sort_by,
@@ -2118,6 +2403,7 @@ def query_live_data(
         q_filter=q_filter,
         hide_disguised=hide_disguised,
         return_all_sessions=return_all_sessions,
+        include_events=include_events,
     )
 
 
@@ -2463,8 +2749,8 @@ def render_live_ui_html(
       <option value="Organic Search">Organic Search</option>
       <option value="AI Search &amp; Assistants">AI Search &amp; Assistants</option>
       <option value="Direct">Direct</option>
-      <option value="Social">Social</option>
-      <option value="Referral">Referral</option>
+      <option value="Social &amp; Messaging">Social &amp; Messaging</option>
+      <option value="External Referral">External Referral</option>
     </select>
     <input id="filter-q" type="text" placeholder="搜 IP / 路径 / 来源 / 运营商..." aria-label="关键字筛选">
     <label class="chk-lbl"><input type="checkbox" id="hide-disguised"> 隐藏疑似伪装</label>
@@ -2560,6 +2846,7 @@ def render_live_ui_html(
     if (includePage) {{
       sp.set('page', String(state.page));
       sp.set('page_size', String(state.pageSize));
+      sp.set('include_events', state.view === 'events' ? '1' : '0');
     }}
     return sp.toString();
   }}
@@ -2939,7 +3226,7 @@ def render_live_ui_html(
       const cross = rCross.ok ? await rCross.json() : null;
       if (intel.error) throw new Error(intel.error);
       showManualResult(intel, cross);
-      await fetchLive();
+      await fetchLive(true);
     }} catch (err) {{
       alert('体检失败：' + err.message);
     }} finally {{
@@ -3060,6 +3347,7 @@ def render_live_ui_html(
     state.view = b.dataset.view;
     syncLinks();
     if (state.view === 'trends') {{ fetchTrends(); }}
+    else if (state.view === 'events') {{ fetchLive(true); }}
     else if (state.lastData) {{ renderTable(state.lastData); }}
   }}));
 
@@ -3161,18 +3449,19 @@ def create_handler(
     portal_domain: str = "analytics.example.com",
     internal_ips: set[str] | None = None,
     trends_db: str = DEFAULT_TRENDS_DB,
+    max_tail_bytes: int = MAX_TAIL_READ_BYTES,
 ) -> type[BaseHTTPRequestHandler]:
     allowed_domains = {s["domain"] for s in sites}
     ui_html_bytes = render_live_ui_html(sites, portal_domain=portal_domain).encode("utf-8")
     ui_html_gzip = gzip.compress(ui_html_bytes, compresslevel=6)
 
     snap_cache_lock = threading.Lock()
-    snap_cache: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
-    snap_key_locks: dict[tuple[str, str, str], threading.Lock] = {}
+    snap_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+    snap_key_locks: dict[tuple[str, str], threading.Lock] = {}
     SNAP_CACHE_MAX = 4
 
-    def _get_snapshot(domain: str, window_key: str, cat: str, auto_deep_check: bool = True) -> dict[str, Any]:
-        skey = (domain, window_key, cat)
+    def _get_snapshot(domain: str, window_key: str, auto_deep_check: bool = True) -> dict[str, Any]:
+        skey = (domain, window_key)
         ttl = 20.0 if window_key == "24h" else 4.0
         now = time.monotonic()
         with snap_cache_lock:
@@ -3195,12 +3484,13 @@ def create_handler(
             snap = build_live_snapshot(
                 domain=domain,
                 window_key=window_key,
-                category_filter=cat,
+                category_filter="all",
                 log_dir=log_dir,
                 intel_svc=intel_svc,
                 auto_deep_check=auto_deep_check,
                 internal_ips=internal_ips,
                 sites=sites,
+                max_tail_bytes=max_tail_bytes,
             )
             with snap_cache_lock:
                 snap_cache[skey] = (time.monotonic(), snap)
@@ -3250,6 +3540,7 @@ def create_handler(
         channel_filter = (qs.get("channel", [""])[0]).strip()[:48]
         q_filter = (qs.get("q", [""])[0]).strip()[:120]
         hide_disguised = (qs.get("hide_disguised", ["0"])[0]).strip() in ("1", "true", "yes")
+        include_events = (qs.get("include_events", ["1"])[0]).strip().lower() not in ("0", "false", "no")
         return (
             {
                 "domain": domain,
@@ -3263,6 +3554,7 @@ def create_handler(
                 "channel_filter": channel_filter,
                 "q_filter": q_filter,
                 "hide_disguised": hide_disguised,
+                "include_events": include_events,
             },
             "",
         )
@@ -3343,6 +3635,7 @@ def create_handler(
                     qparams["channel_filter"],
                     qparams["q_filter"],
                     qparams["hide_disguised"],
+                    qparams["include_events"],
                 )
                 sig = _log_signature(qparams["domain"])
                 now = time.monotonic()
@@ -3352,9 +3645,10 @@ def create_handler(
                         self._send(HTTPStatus.OK, "application/json; charset=utf-8", b"", precompressed_gz=cached[2])
                         return
 
-                snap = _get_snapshot(qparams["domain"], qparams["window_key"], qparams["cat"], auto_deep_check=True)
+                snap = _get_snapshot(qparams["domain"], qparams["window_key"], auto_deep_check=True)
                 payload = slice_live_snapshot(
                     snap,
+                    category_filter=qparams["cat"],
                     page=qparams["page"],
                     page_size=qparams["page_size"],
                     sort_by=qparams["sort_by"],
@@ -3363,6 +3657,8 @@ def create_handler(
                     channel_filter=qparams["channel_filter"],
                     q_filter=qparams["q_filter"],
                     hide_disguised=qparams["hide_disguised"],
+                    include_events=qparams["include_events"],
+                    intel_svc=intel_svc,
                 )
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 gz = gzip.compress(raw, compresslevel=5)
@@ -3379,9 +3675,10 @@ def create_handler(
                 if qparams is None:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": err})
                     return
-                snap = _get_snapshot(qparams["domain"], qparams["window_key"], qparams["cat"], auto_deep_check=False)
+                snap = _get_snapshot(qparams["domain"], qparams["window_key"], auto_deep_check=False)
                 payload = slice_live_snapshot(
                     snap,
+                    category_filter=qparams["cat"],
                     sort_by=qparams["sort_by"],
                     country_filter=qparams["country_filter"],
                     lang_filter=qparams["lang_filter"],
@@ -3389,6 +3686,8 @@ def create_handler(
                     q_filter=qparams["q_filter"],
                     hide_disguised=qparams["hide_disguised"],
                     return_all_sessions=True,
+                    include_events=False,
+                    intel_svc=intel_svc,
                 )
                 csv_bytes = export_sessions_csv(payload)
                 safe_dom = re.sub(r"[^A-Za-z0-9._-]", "_", qparams["domain"])
@@ -3484,6 +3783,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     cfg = config_loader.load_config(args.config)
+    rep.configure_timezone(cfg.get("timezone_offset_hours", 8))
     paths = cfg["paths"]
     lm_cfg = cfg["live_monitor"]
     sites = cfg.get("sites") or msd.DEFAULT_SITES
@@ -3492,13 +3792,34 @@ def main(argv: list[str] | None = None) -> int:
 
     host = args.host or lm_cfg.get("host", DEFAULT_HOST)
     port = args.port if args.port is not None else int(lm_cfg.get("port", DEFAULT_PORT))
+    max_tail_mb = max(1, int(lm_cfg.get("max_tail_mb", MAX_TAIL_READ_BYTES // (1024 * 1024))))
+    max_tail_bytes = max_tail_mb * 1024 * 1024
+    force_cooldown = float(lm_cfg.get("force_check_cooldown_seconds", FORCE_CHECK_COOLDOWN_SECONDS))
+
     log_dir = args.log_dir or paths["log_dir"]
-    city_db = args.city_db or paths["geoip_city_db"]
-    asn_db = args.asn_db or paths["geoip_asn_db"]
+    city_db = args.city_db if args.city_db is not None else paths["geoip_city_db"]
+    asn_db = args.asn_db if args.asn_db is not None else paths["geoip_asn_db"]
+    ipinfo_lite_db = paths.get("geoip_ipinfo_lite_db", DEFAULT_IPINFO_LITE_DB)
+    fallback_city_db = paths.get("geoip_fallback_db", rep.FALLBACK_GEOIP_DB)
     cache_db = args.cache_db or paths["cache_db"]
     trends_db = args.trends_db or paths.get("trends_db", DEFAULT_TRENDS_DB)
 
-    intel_svc = IpIntelService(city_db, asn_db, cache_db)
+    intel_svc = IpIntelService(
+        city_db,
+        asn_db,
+        cache_db,
+        ipinfo_lite_db=ipinfo_lite_db,
+        fallback_city_db=fallback_city_db,
+        force_cooldown_seconds=force_cooldown,
+    )
+
+    if hasattr(signal, "SIGHUP"):
+        def _handle_sighup(_signum: int, _frame: Any) -> None:
+            ok = intel_svc.reload_offline_dbs()
+            print(f"[OK] SIGHUP received: reloaded offline MMDB databases (loaded={ok})", flush=True)
+
+        signal.signal(signal.SIGHUP, _handle_sighup)
+
     handler_cls = create_handler(
         log_dir,
         intel_svc,
@@ -3506,6 +3827,7 @@ def main(argv: list[str] | None = None) -> int:
         portal_domain=portal_domain,
         internal_ips=internal_ips,
         trends_db=trends_db,
+        max_tail_bytes=max_tail_bytes,
     )
     server = BoundedThreadingHTTPServer((host, port), handler_cls)
     print(f"[OK] Live monitor listening on http://{host}:{port} ({len(sites)} sites)", flush=True)

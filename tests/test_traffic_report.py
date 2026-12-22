@@ -713,10 +713,10 @@ class TestTrafficReport(unittest.TestCase):
         changelog_txt = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
         readme_txt = (repo_root / "README.md").read_text(encoding="utf-8")
 
-        self.assertEqual(version_txt, "1.3.0")
-        self.assertEqual(src.__version__, "1.3.0")
-        self.assertIn("## [1.3.0]", changelog_txt)
-        self.assertIn("1.3.0", readme_txt)
+        self.assertEqual(version_txt, "1.3.1")
+        self.assertEqual(src.__version__, "1.3.1")
+        self.assertIn("## [1.3.1]", changelog_txt)
+        self.assertIn("1.3.1", readme_txt)
 
         forbidden_domains = [
             "automall" + "china",
@@ -774,6 +774,58 @@ class TestTrafficReport(unittest.TestCase):
                     {"example.com", "example.org", "example.net"},
                     msg=f"Non-example email {email} found in {fp}",
                 )
+
+    def test_v131_fast_timestamp_parser_per_site_rules_and_dc_trends_exclusion(self) -> None:
+        # Fast-path timestamp parser parity across multiple offsets
+        for ts_str in (
+            "02/Dec/2026:01:36:33 +0000",
+            "10/Dec/2026:09:36:33 +0800",
+            "28/Feb/2024:23:59:59 -0500",
+            "29/Feb/2024:12:00:00 +0530",
+        ):
+            expected = dt.datetime.strptime(ts_str, "%d/%b/%Y:%H:%M:%S %z").astimezone(rep.BJT)
+            self.assertEqual(rep.parse_nginx_timestamp(ts_str), expected)
+        self.assertIsNone(rep.parse_nginx_timestamp("invalid-timestamp"))
+
+        # configure_timezone wires custom offset and restores cleanly
+        try:
+            tz_neg5 = rep.configure_timezone(-5)
+            self.assertEqual(tz_neg5.utcoffset(None), dt.timedelta(hours=-5))
+        finally:
+            rep.configure_timezone(8)
+
+        # analyze_logs respects per-site product_prefixes & conversion_keywords
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "custom.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write('198.51.100.1 - - [01/Dec/2026:10:00:00 +0800] "GET /custom-sku/a1/ HTTP/2.0" 200 10000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+                fh.write('198.51.100.1 - - [01/Dec/2026:10:01:00 +0800] "GET /book-demo/ HTTP/2.0" 200 10000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+            win = rep.compute_period_window("daily", dt.date(2026, 12, 2))
+            cur, _prev = rep.analyze_logs(
+                [log_path],
+                win,
+                set(rep.DEFAULT_INTERNAL_IPS),
+                product_prefixes=("/custom-sku/",),
+                conversion_keywords=("/book-demo",),
+            )
+            self.assertEqual(cur["product_pages_pv"]["/custom-sku/a1/"], 1)
+            self.assertEqual(cur["conversion_pages_pv"]["/book-demo/"], 1)
+
+            # multi_site_dashboard daily_trends high_intent excludes datacenter IPs when checker provided
+            now_bjt = dt.datetime(2026, 12, 2, 12, 0, 0, tzinfo=rep.BJT)
+            log2 = os.path.join(tmpdir, "example.com.log")
+            with open(log2, "w", encoding="utf-8") as fh:
+                fh.write('198.51.100.10 - - [02/Dec/2026:09:00:00 +0800] "GET /quote/ HTTP/2.0" 200 10000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+                fh.write('198.51.100.11 - - [02/Dec/2026:09:01:00 +0800] "GET /quote/ HTTP/2.0" 200 10000 "-" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+            res = msd.analyze_site_single_pass(
+                "example.com",
+                log2,
+                now_bjt,
+                set(rep.DEFAULT_INTERNAL_IPS),
+                rep.GeoLookup(None),
+                datacenter_checker=lambda ip: ip == "198.51.100.10",
+            )
+            self.assertEqual(res["daily_records"][0]["high_intent_ips"], 1)
 
 
 if __name__ == "__main__":

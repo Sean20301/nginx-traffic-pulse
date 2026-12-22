@@ -370,6 +370,7 @@ def analyze_site_single_pass(
     internal_ips: set[str],
     geo: rep.GeoLookup,
     sites: list[dict[str, Any]] | None = None,
+    datacenter_checker: Any = None,
 ) -> dict[str, Any]:
     """Single-pass read-only scan extracting 24h / 7d / 30d + daily trend archive + 24h health."""
     today_start = dt.datetime(now_bjt.year, now_bjt.month, now_bjt.day, 0, 0, 0, tzinfo=rep.BJT)
@@ -562,6 +563,12 @@ def analyze_site_single_pass(
         for ip in drec["ips"]:
             country, _city = geo.lookup(ip)
             day_country_ips[country].add(ip)
+            if datacenter_checker is not None:
+                try:
+                    if datacenter_checker(ip):
+                        continue
+                except Exception:
+                    pass
             score = 0
             if ip in drec["ip_conv"]:
                 score += 3
@@ -1019,12 +1026,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     cfg = config_loader.load_config(args.config)
+    rep.configure_timezone(cfg.get("timezone_offset_hours", 8))
     paths = cfg["paths"]
 
     output_dir = args.output_dir or paths["portal_output_dir"]
     log_dir = args.log_dir or paths["log_dir"]
-    geoip_db = args.geoip_db or paths["geoip_city_db"]
-    asn_db = args.asn_db or paths["geoip_asn_db"]
+    geoip_db = args.geoip_db if args.geoip_db is not None else paths["geoip_city_db"]
+    asn_db = args.asn_db if args.asn_db is not None else paths["geoip_asn_db"]
+    ipinfo_lite_db = paths.get("geoip_ipinfo_lite_db", rep.DEFAULT_IPINFO_LITE_DB)
+    fallback_geoip_db = paths.get("geoip_fallback_db", rep.FALLBACK_GEOIP_DB)
     trends_db = args.trends_db if args.trends_db is not None else paths.get("trends_db", DEFAULT_TRENDS_DB)
     portal_domain = cfg.get("portal_domain", "analytics.example.com")
     portal_title = cfg.get("portal_title", "多站点中文流量统计中心")
@@ -1057,7 +1067,32 @@ def main(argv: list[str] | None = None) -> int:
         with open(robots_path, "w", encoding="utf-8") as fh:
             fh.write("User-agent: *\nDisallow: /\n")
 
-        geo = rep.GeoLookup(geoip_db)
+        geo = rep.GeoLookup(geoip_db, fallback_db=fallback_geoip_db, ipinfo_lite_db=ipinfo_lite_db)
+        dc_checker = None
+        dc_asn_obj = None
+        try:
+            if __package__ in (None, ""):
+                import live_monitor as _lm
+            else:
+                from . import live_monitor as _lm
+            if (asn_db and os.path.isfile(asn_db)) or (ipinfo_lite_db and os.path.isfile(ipinfo_lite_db)):
+                dc_asn_obj = _lm.OfflineGeoAsn(
+                    city_db="",
+                    asn_db=asn_db,
+                    ipinfo_lite_db=ipinfo_lite_db,
+                )
+                _dc_cache: dict[str, bool] = {}
+
+                def _check_dc(ip_addr: str) -> bool:
+                    hit = _dc_cache.get(ip_addr)
+                    if hit is None:
+                        hit = bool(dc_asn_obj.lookup(ip_addr).get("is_datacenter"))
+                        _dc_cache[ip_addr] = hit
+                    return hit
+
+                dc_checker = _check_dc
+        except Exception:
+            dc_checker = None
         summaries: list[dict[str, Any]] = []
         all_daily_records: list[dict[str, Any]] = []
 
@@ -1072,7 +1107,15 @@ def main(argv: list[str] | None = None) -> int:
                 if not os.path.isfile(log_path):
                     continue
 
-                res = analyze_site_single_pass(domain, log_path, now_bjt, internal_ips, geo, sites=sites_cfg)
+                res = analyze_site_single_pass(
+                    domain,
+                    log_path,
+                    now_bjt,
+                    internal_ips,
+                    geo,
+                    sites=sites_cfg,
+                    datacenter_checker=dc_checker,
+                )
                 all_daily_records.extend(res.get("daily_records") or [])
                 buckets = res["buckets"]
 
@@ -1088,6 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
                         locale="zh_CN.UTF-8",
                         asn_db=asn_db,
                     )
+                    lines.clear()
                     if ok:
                         inject_nav_bar(out_html, domain, rk, sites_cfg, updated_str)
                     else:
@@ -1141,6 +1185,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
         finally:
             geo.close()
+            if dc_asn_obj is not None:
+                dc_asn_obj.close()
 
         trends_rows_saved = 0
         if trends_db and all_daily_records:
@@ -1154,7 +1200,10 @@ def main(argv: list[str] | None = None) -> int:
 
         city_ver = rep.get_mmdb_version_label(geoip_db)
         asn_ver = rep.get_mmdb_version_label(asn_db)
-        mmdb_info = f"City {city_ver} / ASN {asn_ver}"
+        mmdb_parts = [f"City {city_ver}", f"ASN {asn_ver}"]
+        if ipinfo_lite_db and os.path.isfile(ipinfo_lite_db):
+            mmdb_parts.insert(0, f"IPinfo {rep.get_mmdb_version_label(ipinfo_lite_db)}")
+        mmdb_info = " / ".join(mmdb_parts)
         index_html = render_portal_index(
             summaries,
             updated_str,

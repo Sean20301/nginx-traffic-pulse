@@ -20,6 +20,7 @@
     "report_dir": "/var/log/nginx-traffic-pulse/reports",
     "geoip_city_db": "/opt/nginx-traffic-pulse/data/dbip-city-lite.mmdb",
     "geoip_asn_db": "/opt/nginx-traffic-pulse/data/dbip-asn-lite.mmdb",
+    "geoip_ipinfo_lite_db": "/opt/nginx-traffic-pulse/data/ipinfo-lite.mmdb",
     "geoip_fallback_db": "",
     "cache_db": "/var/lib/nginx-traffic-pulse/ip_intel_cache.db",
     "trends_db": "/var/lib/nginx-traffic-pulse/daily_trends.db",

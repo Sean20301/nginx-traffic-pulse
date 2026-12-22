@@ -978,6 +978,215 @@ class TestLiveMonitor(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sentinel.send_lead_webhook("http://hooks.example.com/leads", leads, now_bjt)
 
+    def test_v131_channel_filter_alignment_and_aliases(self) -> None:
+        html_doc = lm.render_live_ui_html(msd.DEFAULT_SITES)
+        self.assertIn('value="Social &amp; Messaging"', html_doc)
+        self.assertIn('value="External Referral"', html_doc)
+        self.assertNotIn('value="Social"', html_doc)
+        self.assertNotIn('value="Referral"', html_doc)
+
+        now_bjt = dt.datetime.now(rep.BJT).replace(microsecond=0)
+        ts = (now_bjt - dt.timedelta(minutes=5)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir, "cache.db"))
+            try:
+                log_path = os.path.join(tmpdir, "example.com.log")
+                with open(log_path, "w", encoding="utf-8") as fh:
+                    fh.write(f'198.51.100.1 - - [{ts}] "GET /products/a/ HTTP/2.0" 200 10000 "https://l.facebook.com/l.php" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+                    fh.write(f'198.51.100.2 - - [{ts}] "GET /products/b/ HTTP/2.0" 200 10000 "https://partner.example.org/p" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+                    fh.write(f'198.51.100.3 - - [{ts}] "GET /products/c/ HTTP/2.0" 200 10000 "https://www.google.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0"\n')
+
+                for ch_query, expected_ip in (
+                    ("Social & Messaging", "198.51.100.1"),
+                    ("Social", "198.51.100.1"),
+                    ("External Referral", "198.51.100.2"),
+                    ("Referral", "198.51.100.2"),
+                ):
+                    res = lm.query_live_data(
+                        "example.com", "30m", "all", tmpdir, svc,
+                        auto_deep_check=False, now_bjt=now_bjt, channel_filter=ch_query,
+                    )
+                    self.assertEqual([s["ip"] for s in res["sessions"]], [expected_ip], msg=f"channel={ch_query}")
+            finally:
+                svc.close()
+
+    def test_v131_shared_snapshot_multi_tab_intel_refresh_and_on_demand_events(self) -> None:
+        now_bjt = dt.datetime.now(rep.BJT).replace(microsecond=0)
+        ts = (now_bjt - dt.timedelta(minutes=5)).strftime("%d/%b/%Y:%H:%M:%S +0800")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=os.path.join(tmpdir, "cache.db"))
+            log_path = os.path.join(tmpdir, "example.com.log")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(f'198.51.100.20 - - [{ts}] "GET /products/p1/ HTTP/2.0" 200 12000 "https://www.google.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "en-US" "cross-site" "navigate"\n')
+                fh.write(f'198.51.100.20 - - [{ts}] "GET /quote/ HTTP/2.0" 200 12000 "https://example.com/" "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0" "en-US" "same-origin" "navigate"\n')
+                fh.write(f'198.51.100.21 - - [{ts}] "GET /robots.txt HTTP/2.0" 200 400 "-" "Mozilla/5.0 (compatible; GPTBot/1.3)"\n')
+                fh.write(f'198.51.100.22 - - [{ts}] "GET /.env HTTP/2.0" 403 400 "-" "Mozilla/5.0"\n')
+
+            sites = [s for s in msd.DEFAULT_SITES if s["domain"] == "example.com"]
+            handler_cls = lm.create_handler(tmpdir, svc, sites, trends_db=os.path.join(tmpdir, "t.db"))
+            srv = lm.BoundedThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            orig_tail = rep.tail_log_files_since
+            tail_calls = {"n": 0}
+
+            def counting_tail(*args, **kwargs):
+                tail_calls["n"] += 1
+                return orig_tail(*args, **kwargs)
+
+            try:
+                with mock.patch.object(svc, "schedule_background_check"), mock.patch.object(
+                    rep, "tail_log_files_since", side_effect=counting_tail
+                ):
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/live/api/live?site=example.com&window=24h&category=all&include_events=0",
+                        timeout=5,
+                    ) as resp:
+                        body_all = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body_all["events"], [])
+                    self.assertEqual(body_all["pagination"]["total_sessions"], 3)
+                    self.assertEqual(tail_calls["n"], 1)
+
+                    # Switching tabs reuses the SAME (domain, window) snapshot with ZERO extra log scans
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/live/api/live?site=example.com&window=24h&category=official_bot&include_events=1",
+                        timeout=5,
+                    ) as resp:
+                        body_bot = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(tail_calls["n"], 1)
+                    self.assertEqual([s["ip"] for s in body_bot["sessions"]], ["198.51.100.21"])
+                    self.assertEqual(len(body_bot["events"]), 1)
+
+                    # Advancing intel_svc.version refreshes intel in RAM immediately on cached 24h snapshot
+                    svc.save_cache(
+                        "198.51.100.20",
+                        {
+                            "ip": "198.51.100.20",
+                            "country": "德国",
+                            "country_code": "DE",
+                            "city": "Berlin",
+                            "timezone": "Europe/Berlin",
+                            "is_datacenter": False,
+                            "deep_checked": True,
+                            "risk_score": 0,
+                            "rdap_country": "DE",
+                        },
+                    )
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/live/api/live?site=example.com&window=24h&category=human&include_events=0",
+                        timeout=5,
+                    ) as resp:
+                        body_human = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(tail_calls["n"], 1)
+                    self.assertEqual(body_human["sessions"][0]["intel"]["country_code"], "DE")
+                    self.assertEqual(body_human["sessions"][0]["intel"]["city"], "Berlin")
+                    self.assertTrue(body_human["sessions"][0]["intel"]["deep_checked"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                svc.close()
+
+    def test_v131_ipinfo_lite_schema_reload_dc_keywords_tiered_ttl_and_batch_ipquery(self) -> None:
+        # Tightened DC keywords: no false positives on generic ISP names containing "Cloud" or "Server"
+        self.assertFalse(lm.is_datacenter_org_name("China Telecom Cloud Broadband"))
+        self.assertFalse(lm.is_datacenter_org_name("Regional Access Server ISP"))
+        self.assertTrue(lm.is_datacenter_org_name("Dedicated Server Hosting LLC"))
+        self.assertTrue(lm.is_datacenter_org_name("Hetzner Online GmbH"))
+
+        # IPinfo Lite flat schema extraction
+        self.assertEqual(
+            rep.extract_geo_from_record({"country_code": "DE", "country": "Germany", "asn": "AS3320", "as_name": "Deutsche Telekom"}),
+            ("德国", "-"),
+        )
+
+        # OfflineGeoAsn prefers daily IPinfo Lite Country + ASN when present
+        class FakeReader:
+            def __init__(self, data):
+                self._data = data
+                self.closed = False
+
+            def get(self, ip):
+                return self._data.get(ip)
+
+            def close(self):
+                self.closed = True
+
+        geo = lm.OfflineGeoAsn(city_db="", asn_db="")
+        geo._city_reader = FakeReader({"198.51.100.5": {"country": {"iso_code": "US", "names": {"zh-CN": "美国"}}, "city": {"names": {"en": "OldCity"}}}})
+        geo._asn_reader = FakeReader({"198.51.100.5": {"autonomous_system_number": 1234, "autonomous_system_organization": "Old ASN"}})
+        geo._ipinfo_reader = FakeReader({"198.51.100.5": {"country_code": "DE", "country": "Germany", "asn": "AS3320", "as_name": "Deutsche Telekom AG"}})
+        info = geo.lookup("198.51.100.5")
+        self.assertEqual(info["country_code"], "DE")
+        self.assertEqual(info["country"], "德国")
+        self.assertEqual(info["asn"], "AS3320")
+        self.assertEqual(info["org"], "Deutsche Telekom AG")
+        geo.close()
+
+        # Batch ipquery prefetch for >=2 background IPs + city refinement + tiered 3d risk TTL + reload bump
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_db = os.path.join(tmpdir, "cache.db")
+            svc = lm.IpIntelService(city_db="", asn_db="", cache_db=cache_db, force_cooldown_seconds=30.0)
+            try:
+                v0 = svc.version
+                svc.reload_offline_dbs()
+                self.assertEqual(svc.version, v0 + 1)
+
+                # Tiered TTL: 4-day-old VPN record is treated as expired (3d TTL), 4-day-old clean record stays valid (7d TTL)
+                four_days_ago = int(time.time()) - 4 * 86400
+                conn = sqlite3.connect(cache_db)
+                conn.execute(
+                    "INSERT INTO ip_intel (ip, data_json, updated_at) VALUES (?, ?, ?)",
+                    ("203.0.113.80", json.dumps({"ip": "203.0.113.80", "is_vpn": True, "deep_checked": True}), four_days_ago),
+                )
+                conn.execute(
+                    "INSERT INTO ip_intel (ip, data_json, updated_at) VALUES (?, ?, ?)",
+                    ("203.0.113.81", json.dumps({"ip": "203.0.113.81", "is_vpn": False, "deep_checked": True}), four_days_ago),
+                )
+                conn.commit()
+                conn.close()
+                self.assertIsNone(svc.get_cached("203.0.113.80"))
+                self.assertIsNotNone(svc.get_cached("203.0.113.81"))
+
+                # Batch prefetch via _run_bg_batch makes ONE ipquery call for 2 IPs
+                batch_payload = [
+                    {
+                        "ip": "203.0.113.90",
+                        "isp": {"asn": "AS3320", "org": "Deutsche Telekom", "isp": "Deutsche Telekom"},
+                        "location": {"country": "Germany", "country_code": "DE", "city": "Frankfurt", "timezone": "Europe/Berlin"},
+                        "risk": {"is_datacenter": False, "is_vpn": False, "is_proxy": False, "is_tor": False, "is_mobile": False, "risk_score": 0},
+                    },
+                    {
+                        "ip": "203.0.113.91",
+                        "isp": {"asn": "AS25019", "org": "Saudi Telecom", "isp": "STC"},
+                        "location": {"country": "Saudi Arabia", "country_code": "SA", "city": "Riyadh", "timezone": "Asia/Riyadh"},
+                        "risk": {"is_datacenter": False, "is_vpn": False, "is_proxy": False, "is_tor": False, "is_mobile": True, "risk_score": 0},
+                    },
+                ]
+                seen_urls: list[str] = []
+
+                def fake_get(url, timeout=5.0):
+                    seen_urls.append(url)
+                    if "api.ipquery.io/203.0.113.90,203.0.113.91" in url:
+                        return batch_payload
+                    if "rdap.org/ip/203.0.113.90" in url:
+                        return {"country": "DE", "name": "DTAG"}
+                    if "rdap.org/ip/203.0.113.91" in url:
+                        return {"country": "SA", "name": "STC"}
+                    return None
+
+                with mock.patch.object(lm, "is_valid_public_ip", return_value=True), mock.patch.object(
+                    svc, "_http_get_json", side_effect=fake_get
+                ):
+                    svc._run_bg_batch([("203.0.113.90", False), ("203.0.113.91", False)])
+
+                ipq_calls = [u for u in seen_urls if "api.ipquery.io" in u]
+                self.assertEqual(len(ipq_calls), 1)
+                self.assertEqual(svc.get_fast("203.0.113.90")["city"], "Frankfurt")
+                self.assertEqual(svc.get_fast("203.0.113.91")["country"], "沙特阿拉伯")
+            finally:
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

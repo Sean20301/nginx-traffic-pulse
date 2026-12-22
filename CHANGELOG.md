@@ -5,6 +5,30 @@ All notable changes to **Nginx Traffic Pulse** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-22
+
+### Fixed
+- **Channel Filter Alignment (`src/live_monitor.py`)**:
+  - Fixed `<select id="channel-select">` option values from `Social`/`Referral` to exact backend channel names `Social & Messaging` and `External Referral`, and added backward-compatible alias mapping (`CHANNEL_FILTER_ALIASES`) in `slice_live_snapshot()`.
+- **Full `config.json` Runtime Wiring (`src/config_loader.py`, `src/traffic_report.py`, `src/multi_site_dashboard.py`, `src/live_monitor.py`, `src/health_sentinel.py`)**:
+  - Wired `timezone_offset_hours` (`configure_timezone`), `paths.geoip_fallback_db`, `paths.geoip_ipinfo_lite_db`, `live_monitor.max_tail_mb`, and `live_monitor.force_check_cooldown_seconds` into all runtime entrypoints.
+  - Wired per-site `product_prefixes` and `conversion_keywords` into `traffic_report.py:analyze_logs()` and aligned `multi_site_dashboard.py` daily trends `high_intent_ips` to exclude offline datacenter IPs.
+  - Fixed `OfflineGeoAsn` reader lifecycle cleanup (`try...finally: close()`) and added `_safe_hops` + transient-error retry in `health_sentinel.py:send_lead_webhook()`.
+- **Instant Post-Deep-Check Refresh on `24h` Window (`src/live_monitor.py`)**:
+  - Added `refresh_snapshot_intel()` so cached `24h` snapshots immediately reflect new manual/background deep-check results in RAM (<2 ms, zero log re-reads) whenever `intel_svc.version` advances; updated frontend `inspectIp()` to invoke `fetchLive(true)`.
+
+### Performance & IP Intelligence Upgrade
+- **Shared `(domain, window)` Snapshot & On-Demand `events` (`src/live_monitor.py`)**:
+  - Consolidated `snap_cache` to key by `(domain, window)` instead of `(domain, window, category)`, eliminating 3–5× redundant log scans when switching category tabs.
+  - Added `include_events=0|1` on `/live/api/live` (UI sends `include_events=0` in session view and loads events on demand when switching to raw stream), skipping 150 unused `ZoneInfo` conversions and shrinking response payloads.
+- **5–8× Faster Log Parsing Hot Path (`src/traffic_report.py`)**:
+  - Replaced per-line `datetime.strptime()` in `parse_nginx_timestamp()` with a fixed-format slice + cached timezone offset fast path (with `strptime` fallback).
+  - Added `"%"` and `"//"` fast-path guards in `is_scanner_request()` to avoid unnecessary double URL decoding and regex substitutions on normal paths.
+- **Multi-Source Offline MMDB & Zero-Downtime `SIGHUP` Reload (`src/live_monitor.py`, `src/traffic_report.py`, `scripts/update_mmdb.sh`, `deploy/live-monitor.service.example`)**:
+  - Added full support for daily **IPinfo Lite MMDB** (commercial-grade Country + ASN) alongside **MaxMind GeoLite2** and zero-registration **DB-IP Lite** (with automatic previous-month rollover fallback and strict non-null benchmark IP validation).
+  - Implemented thread-safe `OfflineGeoAsn.reload()` + `SIGHUP` handler (`ExecReload=/bin/kill -HUP $MAINPID`) for zero-downtime MMDB swaps.
+  - Tightened `DATACENTER_ORG_KEYWORDS` to eliminate broad ISP false positives, enabled `api.ipquery.io` multi-IP batch prefetch for background deep checks, allowed live deep checks to refine stale offline cities, and introduced tiered cache TTL (`3d` for VPN/proxy/Tor/mobile/high-risk, `7d` default).
+
 ## [1.3.0] - 2026-12-10
 
 ### Added & Changed

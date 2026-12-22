@@ -36,7 +36,19 @@ sudo nano /etc/nginx-traffic-pulse/smtp.env
 sudo chmod 600 /etc/nginx-traffic-pulse/smtp.env
 ```
 
-## 4. 下载离线 DB-IP 库并启动实时服务
+## 4. 下载离线 IP 库（支持多源日更/周更/免 Key）并启动实时服务
+
+默认零注册模式自动下载 **DB-IP City & ASN Lite**（含月初自动回退上月与严格非空校验）。如需更高精准度与每日/每周更新，可创建 `/etc/nginx-traffic-pulse/ipdb.env`（`chmod 600`）填入免费 Token：
+
+```bash
+# 可选：每日更新的 IPinfo Lite（免费账号 Token，商业级 Country + ASN 精度）
+IPINFO_TOKEN=your_free_ipinfo_token
+# 可选：每周更新 2 次的 MaxMind GeoLite2 City & ASN（替代 DB-IP Lite）
+MAXMIND_ACCOUNT_ID=your_account_id
+MAXMIND_LICENSE_KEY=your_license_key
+```
+
+随后下载并启动实时服务（后续更新将通过 `systemctl reload` 发送 `SIGHUP` 实现零停机热重载）：
 
 ```bash
 sudo bash /opt/nginx-traffic-pulse/update_mmdb.sh

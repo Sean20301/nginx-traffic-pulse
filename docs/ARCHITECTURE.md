@@ -73,3 +73,15 @@
    - `live_monitor.py`（非 root 沙箱用户）通过 `file:///.../daily_trends.db?mode=ro` 严格只读 URI 查询 `/live/api/trends`，彻底规避跨用户 WAL/SHM 锁冲突。
 3. **高意向海外买家实时提醒（`src/health_sentinel.py`）**：
    - 与 15 分钟健康检查共用单遍日志尾读（零重复 I/O），严格只读访问 `ip_intel_cache.db`（`?mode=ro`）+ 离线 MMDB，仅对满足「非机房/VPN/代理/Tor + 浏览器请求头真实 + 非 CN/非中文浏览器 + 触达询价页或深度浏览 ≥3 产品页」的高置信度海外买家触发邮件或 SSRF 安全 HTTPS Webhook 提醒，同 `(site, IP)` 24 小时去重冷却。
+
+## 6. 多源离线 IP 库、共享快照与热路径优化（v1.3.1+）
+
+1. **多源离线 MMDB 架构 + `SIGHUP` 零停机热重载**：
+   - 支持 **IPinfo Lite（每日更新，商业同源 Country + ASN）**、**MaxMind GeoLite2（每周 2 次）** 与零注册 **DB-IP Lite（月更 + 月初自动回退上月）** 三源协同；当安装 `ipinfo-lite.mmdb` 时优先采用其日更 Country/ASN，与 City MMDB 互补。
+   - `OfflineGeoAsn.reload()` 原子切换 MMDB Reader，`live_monitor.py` 捕获 `SIGHUP` 零停机热重载并递增 `intel_svc.version`。
+2. **在线深检批量化与分级 TTL**：
+   - 后台深检对 `>=2` 个新 IP 自动使用 `api.ipquery.io/ip1,ip2,...` 批量预取；高风险/代理/VPN/移动蜂窝 IP 采用 3 天短 TTL，普通住宅/商宽保持 7 天 TTL。
+3. **`(domain, window)` 共享快照与毫秒级内存刷新**：
+   - `snap_cache` 按 `(domain, window)` 共享，切换分类 Tab 零磁盘重读；当 `intel_svc.version` 变化时通过 `refresh_snapshot_intel()` 在内存中直接刷新 IP 体检与意向评分，无需重扫日志；`/live/api/live` 支持 `include_events=0|1` 按需下发流水。
+4. **日志解析热路径加速**：
+   - `parse_nginx_timestamp()` 采用固定切片 + 时区偏移缓存快路径（较 `strptime` 提速约 5–8×），`is_scanner_request()` 对无 `%`/`//` 的正常路径跳过二次解码与正则替换。

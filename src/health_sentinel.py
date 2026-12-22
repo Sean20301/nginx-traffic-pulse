@@ -35,7 +35,9 @@ if __package__ in (None, ""):
     import live_monitor as lm
     import multi_site_dashboard as msd
     import traffic_report as rep
+    NTP_VERSION = "1.3.1"
 else:
+    from . import __version__ as NTP_VERSION
     from . import config_loader
     from . import live_monitor as lm
     from . import multi_site_dashboard as msd
@@ -223,6 +225,8 @@ def scan_sites_health_and_leads(
     city_db: str = rep.DEFAULT_GEOIP_DB,
     asn_db: str = lm.DEFAULT_ASN_DB,
     cache_db: str = lm.DEFAULT_CACHE_DB,
+    ipinfo_lite_db: str = rep.DEFAULT_IPINFO_LITE_DB,
+    fallback_city_db: str = "",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Single-pass read-only tail scan returning (health_findings, high_intent_overseas_leads)."""
     now = now_bjt or dt.datetime.now(rep.BJT)
@@ -243,151 +247,164 @@ def scan_sites_health_and_leads(
         if lead_sites is not None
         else {s["domain"] for s in sites if s.get("lead_alerts")}
     )
-    geo_asn = lm.OfflineGeoAsn(city_db, asn_db) if (collect_leads and enabled_lead_sites) else None
+    geo_asn = (
+        lm.OfflineGeoAsn(
+            city_db,
+            asn_db,
+            ipinfo_lite_db=ipinfo_lite_db,
+            fallback_city_db=fallback_city_db,
+        )
+        if (collect_leads and enabled_lead_sites)
+        else None
+    )
 
-    for site in sites:
-        domain = site["domain"]
-        label = site["label"]
-        log_path = os.path.join(log_dir, f"{domain}.log")
-        if not os.path.isfile(log_path):
-            findings.append(
-                {
-                    "key": f"{domain}:missing",
-                    "domain": domain,
-                    "label": label,
-                    "kind": "missing_log",
-                    "summary": "访问日志文件不存在",
-                    "samples": [],
-                }
-            )
-            continue
-
-        mtime = os.path.getmtime(log_path)
-        stale_sec = now_epoch - mtime
-        if stale_sec > stale_hours * 3600:
-            hours_ago = stale_sec / 3600.0
-            findings.append(
-                {
-                    "key": f"{domain}:stale",
-                    "domain": domain,
-                    "label": label,
-                    "kind": "stale_log",
-                    "summary": f"日志已 {hours_ago:.1f} 小时无新写入（超过 {stale_hours:.0f}h 阈值）",
-                    "samples": [],
-                }
-            )
-            continue
-
-        scan_leads_here = collect_leads and (domain in enabled_lead_sites)
-        tail_since = since_lead if scan_leads_here else since_health
-        lines, _trunc, _br = rep.tail_log_files_since(log_path, tail_since, max_bytes=8 * 1024 * 1024)
-
-        count_5xx = 0
-        samples: list[str] = []
-        human_sessions: dict[str, dict[str, Any]] = {}
-        scanner_ips: set[str] = set()
-        site_hosts = msd.build_site_hosts(domain) if scan_leads_here else set()
-        if scan_leads_here:
-            prod_prefixes, conv_keywords = msd.get_site_rules(domain, sites=sites)
-        else:
-            prod_prefixes, conv_keywords = None, None
-
-        for raw in lines:
-            entry = rep.parse_log_line(raw)
-            if entry is None or entry.ts_bjt < tail_since:
-                continue
-            if entry.ip in skip_ips:
+    try:
+        for site in sites:
+            domain = site["domain"]
+            label = site["label"]
+            log_path = os.path.join(log_dir, f"{domain}.log")
+            if not os.path.isfile(log_path):
+                findings.append(
+                    {
+                        "key": f"{domain}:missing",
+                        "domain": domain,
+                        "label": label,
+                        "kind": "missing_log",
+                        "summary": "访问日志文件不存在",
+                        "samples": [],
+                    }
+                )
                 continue
 
-            ua_lower = entry.ua.lower()
-            is_scan = rep.is_scanner_request(entry, ua_lower)
-            if is_scan:
-                scanner_ips.add(entry.ip)
-
-            if entry.ts_bjt >= since_health and 500 <= entry.status <= 599:
-                if not is_scan:
-                    count_5xx += 1
-                    if len(samples) < 3:
-                        samples.append(f"[{entry.status}] {entry.clean_path} ({entry.ip})")
-
-            if not scan_leads_here or entry.ts_bjt < since_lead:
+            mtime = os.path.getmtime(log_path)
+            stale_sec = now_epoch - mtime
+            if stale_sec > stale_hours * 3600:
+                hours_ago = stale_sec / 3600.0
+                findings.append(
+                    {
+                        "key": f"{domain}:stale",
+                        "domain": domain,
+                        "label": label,
+                        "kind": "stale_log",
+                        "summary": f"日志已 {hours_ago:.1f} 小时无新写入（超过 {stale_hours:.0f}h 阈值）",
+                        "samples": [],
+                    }
+                )
                 continue
 
-            cat, detail_label = lm.classify_live_entry(entry, skip_ips)
-            if cat != "human":
-                continue
+            scan_leads_here = collect_leads and (domain in enabled_lead_sites)
+            tail_since = since_lead if scan_leads_here else since_health
+            lines, _trunc, _br = rep.tail_log_files_since(log_path, tail_since, max_bytes=8 * 1024 * 1024)
 
-            ts_epoch = entry.ts_bjt.timestamp()
-            ts_str = (
-                entry.ts_bjt.strftime("%H:%M:%S")
-                if entry.ts_bjt.date() == now_date
-                else entry.ts_bjt.strftime("%m-%d %H:%M:%S")
-            )
-            device, os_name = rep.classify_device_and_os(entry.ua)
-            browser = lm.detect_browser(entry.ua)
-            ref_info = rep.classify_referer(entry.referer, site_hosts=site_hosts)
+            count_5xx = 0
+            samples: list[str] = []
+            human_sessions: dict[str, dict[str, Any]] = {}
+            scanner_ips: set[str] = set()
+            site_hosts = msd.build_site_hosts(domain) if scan_leads_here else set()
+            if scan_leads_here:
+                prod_prefixes, conv_keywords = msd.get_site_rules(domain, sites=sites)
+            else:
+                prod_prefixes, conv_keywords = None, None
 
-            sess = human_sessions.get(entry.ip)
-            if sess is None:
-                sess = {
-                    "ip": entry.ip,
-                    "last_ts": ts_epoch,
-                    "last_time": ts_str,
-                    "hits": 0,
-                    "device": device,
-                    "os": os_name,
-                    "browser": browser,
-                    "accept_lang": entry.accept_lang,
-                    "sec_fetch_site": entry.sec_fetch_site,
-                    "sec_fetch_mode": entry.sec_fetch_mode,
-                    "sources": Counter(),
-                    "channels": set(),
-                    "product_paths": set(),
-                    "conversion_paths": set(),
-                    "hit_conversion_path": False,
-                }
-                human_sessions[entry.ip] = sess
+            for raw in lines:
+                entry = rep.parse_log_line(raw)
+                if entry is None or entry.ts_bjt < tail_since:
+                    continue
+                if entry.ip in skip_ips:
+                    continue
 
-            sess["hits"] += 1
-            if rep.is_product_content_path(entry.clean_path, prefixes=prod_prefixes):
-                sess["product_paths"].add(entry.clean_path)
-            if rep.is_high_intent_path(entry.clean_path, keywords=conv_keywords) or detail_label == "规格书下载":
-                sess["hit_conversion_path"] = True
-                sess["conversion_paths"].add(entry.clean_path)
-            if entry.accept_lang and (not sess["accept_lang"] or sess["accept_lang"] == "-" or ts_epoch >= sess["last_ts"]):
-                sess["accept_lang"] = entry.accept_lang
-            if entry.sec_fetch_site and (not sess["sec_fetch_site"] or sess["sec_fetch_site"] == "-"):
-                sess["sec_fetch_site"] = entry.sec_fetch_site
-            if entry.sec_fetch_mode and (not sess["sec_fetch_mode"] or sess["sec_fetch_mode"] == "-" or entry.sec_fetch_mode == "navigate"):
-                sess["sec_fetch_mode"] = entry.sec_fetch_mode
-            if ts_epoch >= sess["last_ts"]:
-                sess["last_ts"] = ts_epoch
-                sess["last_time"] = ts_str
-                sess["device"] = device
-                sess["os"] = os_name
-                sess["browser"] = browser
-            if ref_info is not None:
-                sess["channels"].add(ref_info[0])
-                sess["sources"][ref_info[1]] += 1
+                ua_lower = entry.ua.lower()
+                is_scan = rep.is_scanner_request(entry, ua_lower)
+                if is_scan:
+                    scanner_ips.add(entry.ip)
 
-        if count_5xx >= threshold_5xx:
-            findings.append(
-                {
-                    "key": f"{domain}:5xx",
-                    "domain": domain,
-                    "label": label,
-                    "kind": "5xx_spike",
-                    "summary": f"近 {window_minutes} 分钟出现 {count_5xx} 次非扫描 5xx 错误（阈值 {threshold_5xx}）",
-                    "samples": samples,
-                }
-            )
+                if entry.ts_bjt >= since_health and 500 <= entry.status <= 599:
+                    if not is_scan:
+                        count_5xx += 1
+                        if len(samples) < 3:
+                            samples.append(f"[{entry.status}] {entry.clean_path} ({entry.ip})")
 
-        if scan_leads_here and human_sessions:
-            for sip in scanner_ips:
-                human_sessions.pop(sip, None)
-            all_leads.extend(
-                _evaluate_overseas_leads(domain, label, human_sessions, geo_asn, cache_db)
-            )
+                if not scan_leads_here or entry.ts_bjt < since_lead:
+                    continue
+
+                cat, detail_label = lm.classify_live_entry(entry, skip_ips)
+                if cat != "human":
+                    continue
+
+                ts_epoch = entry.ts_bjt.timestamp()
+                ts_str = (
+                    entry.ts_bjt.strftime("%H:%M:%S")
+                    if entry.ts_bjt.date() == now_date
+                    else entry.ts_bjt.strftime("%m-%d %H:%M:%S")
+                )
+                device, os_name = rep.classify_device_and_os(entry.ua)
+                browser = lm.detect_browser(entry.ua)
+                ref_info = rep.classify_referer(entry.referer, site_hosts=site_hosts)
+
+                sess = human_sessions.get(entry.ip)
+                if sess is None:
+                    sess = {
+                        "ip": entry.ip,
+                        "last_ts": ts_epoch,
+                        "last_time": ts_str,
+                        "hits": 0,
+                        "device": device,
+                        "os": os_name,
+                        "browser": browser,
+                        "accept_lang": entry.accept_lang,
+                        "sec_fetch_site": entry.sec_fetch_site,
+                        "sec_fetch_mode": entry.sec_fetch_mode,
+                        "sources": Counter(),
+                        "channels": set(),
+                        "product_paths": set(),
+                        "conversion_paths": set(),
+                        "hit_conversion_path": False,
+                    }
+                    human_sessions[entry.ip] = sess
+
+                sess["hits"] += 1
+                if rep.is_product_content_path(entry.clean_path, prefixes=prod_prefixes):
+                    sess["product_paths"].add(entry.clean_path)
+                if rep.is_high_intent_path(entry.clean_path, keywords=conv_keywords) or detail_label == "规格书下载":
+                    sess["hit_conversion_path"] = True
+                    sess["conversion_paths"].add(entry.clean_path)
+                if entry.accept_lang and (not sess["accept_lang"] or sess["accept_lang"] == "-" or ts_epoch >= sess["last_ts"]):
+                    sess["accept_lang"] = entry.accept_lang
+                if entry.sec_fetch_site and (not sess["sec_fetch_site"] or sess["sec_fetch_site"] == "-"):
+                    sess["sec_fetch_site"] = entry.sec_fetch_site
+                if entry.sec_fetch_mode and (not sess["sec_fetch_mode"] or sess["sec_fetch_mode"] == "-" or entry.sec_fetch_mode == "navigate"):
+                    sess["sec_fetch_mode"] = entry.sec_fetch_mode
+                if ts_epoch >= sess["last_ts"]:
+                    sess["last_ts"] = ts_epoch
+                    sess["last_time"] = ts_str
+                    sess["device"] = device
+                    sess["os"] = os_name
+                    sess["browser"] = browser
+                if ref_info is not None:
+                    sess["channels"].add(ref_info[0])
+                    sess["sources"][ref_info[1]] += 1
+
+            if count_5xx >= threshold_5xx:
+                findings.append(
+                    {
+                        "key": f"{domain}:5xx",
+                        "domain": domain,
+                        "label": label,
+                        "kind": "5xx_spike",
+                        "summary": f"近 {window_minutes} 分钟出现 {count_5xx} 次非扫描 5xx 错误（阈值 {threshold_5xx}）",
+                        "samples": samples,
+                    }
+                )
+
+            if scan_leads_here and human_sessions:
+                for sip in scanner_ips:
+                    human_sessions.pop(sip, None)
+                all_leads.extend(
+                    _evaluate_overseas_leads(domain, label, human_sessions, geo_asn, cache_db)
+                )
+    finally:
+        if geo_asn is not None:
+            geo_asn.close()
 
     return findings, all_leads
 
@@ -512,7 +529,13 @@ def render_lead_alert_email(
     return subject, body
 
 
-def send_lead_webhook(webhook_url: str, leads: list[dict[str, Any]], now_bjt: dt.datetime) -> None:
+def send_lead_webhook(
+    webhook_url: str,
+    leads: list[dict[str, Any]],
+    now_bjt: dt.datetime,
+    retries: int = 2,
+    retry_delay: float = 2.0,
+) -> None:
     """Send high-intent overseas leads JSON payload to an SSRF-validated HTTPS webhook."""
     lm.validate_public_https_url(webhook_url)
     payload = json.dumps(
@@ -524,17 +547,32 @@ def send_lead_webhook(webhook_url: str, leads: list[dict[str, Any]], now_bjt: dt
         },
         ensure_ascii=False,
     ).encode("utf-8")
-    req = urllib.request.Request(
-        webhook_url,
-        data=payload,
-        method="POST",
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "nginx-traffic-pulse-sentinel/1.3",
-        },
-    )
-    with lm._SAFE_HTTPS_OPENER.open(req, timeout=WEBHOOK_TIMEOUT) as resp:
-        resp.read(1024)
+    attempts = max(1, int(retries))
+    last_err: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(
+            webhook_url,
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": f"Nginx-Traffic-Pulse-Sentinel/{NTP_VERSION}",
+            },
+        )
+        setattr(req, "_safe_hops", 0)
+        try:
+            with lm._SAFE_HTTPS_OPENER.open(req, timeout=WEBHOOK_TIMEOUT) as resp:
+                status = getattr(resp, "status", 200)
+                resp.read(1024)
+                if 200 <= int(status) < 300:
+                    return
+                raise OSError(f"Webhook returned HTTP {status}")
+        except Exception as exc:
+            last_err = exc
+            if attempt < attempts and retry_delay > 0:
+                time.sleep(retry_delay)
+    if last_err is not None:
+        raise last_err
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -565,6 +603,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     cfg = config_loader.load_config(args.config)
+    rep.configure_timezone(cfg.get("timezone_offset_hours", 8))
     paths = cfg["paths"]
     sent_cfg = cfg["sentinel"]
     sites = cfg.get("sites") or msd.DEFAULT_SITES
@@ -602,8 +641,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.lead_webhook is not None
         else str(sent_cfg.get("lead_webhook", "") or "")
     ).strip()
-    city_db = args.city_db or paths["geoip_city_db"]
-    asn_db = args.asn_db or paths["geoip_asn_db"]
+    city_db = args.city_db if args.city_db is not None else paths["geoip_city_db"]
+    asn_db = args.asn_db if args.asn_db is not None else paths["geoip_asn_db"]
+    ipinfo_lite_db = paths.get("geoip_ipinfo_lite_db", rep.DEFAULT_IPINFO_LITE_DB)
+    fallback_city_db = paths.get("geoip_fallback_db", rep.FALLBACK_GEOIP_DB)
     cache_db = args.cache_db or paths["cache_db"]
 
     lead_sites: set[str] | None = None
@@ -627,6 +668,8 @@ def main(argv: list[str] | None = None) -> int:
         city_db=city_db,
         asn_db=asn_db,
         cache_db=cache_db,
+        ipinfo_lite_db=ipinfo_lite_db,
+        fallback_city_db=fallback_city_db,
     )
 
     state = load_state(state_file)
